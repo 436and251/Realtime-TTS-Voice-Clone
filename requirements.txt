@@ -1,0 +1,22 @@
+# Python 3.12. Choose the PyTorch build at install time (see README).
+torch==2.11.0
+torchaudio==2.11.0
+torchcodec==0.11.0
+voxcpm==2.0.3
+transformers==4.57.6
+soundfile==0.14.0
+lingua-language-detector==2.2.0
+modelscope
+numpy
+
+# Local HTTP and WebSocket service
+fastapi>=0.115
+pydantic>=2
+uvicorn>=0.30
+websockets>=13
+
+# Reference extraction (extract.py)
+requests>=2.31
+yt-dlp
+demucs==4.1.0
+faster-whisper==1.2.1

@@ -1,0 +1,42 @@
+"""启动 Voice Maker 本地常驻服务。"""
+
+import argparse
+from functools import partial
+from pathlib import Path
+
+from voice_service.api import create_app
+from voice_service.backend import VoxBackend
+
+
+def positive(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("请输入正整数")
+    return number
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--device", default="auto", help="auto、cpu、cuda、cuda:N 或 mps")
+    parser.add_argument("--threads", type=positive, default=8, help="CPU 线程上限")
+    parser.add_argument("--cache-size", type=positive, default=10, help="缓存的声音特征数量上限")
+    parser.add_argument("--max-jobs", type=positive, default=8, help="正在运行与等待的请求总数上限")
+    parser.add_argument("--port", type=positive, default=9880)
+    args = parser.parse_args(argv)
+    if args.port > 65535:
+        parser.error("端口不能超过 65535")
+    return args
+
+
+def main():
+    import uvicorn
+
+    args = parse_args()
+    factory = partial(VoxBackend.load, args.device, args.threads)
+    app = create_app(factory, Path(__file__).resolve().parent / "references",
+                     cache_size=args.cache_size, max_jobs=args.max_jobs)
+    uvicorn.run(app, host="127.0.0.1", port=args.port, ws_max_size=16384)
+
+
+if __name__ == "__main__":
+    main()

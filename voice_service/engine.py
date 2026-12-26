@@ -1,0 +1,85 @@
+"""One resident model, one inference thread, bounded FIFO admission."""
+
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from time import perf_counter
+
+from .backend import InferenceBackend
+from .buffer import PlaybackBuffer, pcm16
+from .voices import VoiceCache, VoiceLibrary
+
+
+class Busy(Exception):
+    pass
+
+
+class Engine:
+    def __init__(self, backend: InferenceBackend, root, worker, cache_size, max_jobs):
+        self.backend = backend
+        self.library = VoiceLibrary(root)
+        self.voices = VoiceCache(backend.prepare, cache_size)
+        self.worker = worker
+        self.lock = asyncio.Lock()
+        self.pending = 0
+        self.max_jobs = max_jobs
+
+    @property
+    def rate(self):
+        return self.backend.rate
+
+    def status(self):
+        return {
+            "device": self.backend.device,
+            "backend": type(self.backend).__name__,
+            "sample_rate": self.rate,
+            "pending": self.pending,
+            "max_jobs": self.max_jobs,
+            "cache": self.voices.cached.cache_info()._asdict(),
+        }
+
+    def _generate(self, request, streaming):
+        path = self.library.find(request.voice) if request.voice is not None else None
+        voice = self.voices.resolve(path, request.mode, request.input)
+        yield from self.backend.generate(request.input, voice, request.steps, streaming)
+
+    @asynccontextmanager
+    async def job(self, request, streaming):
+        if self.pending >= self.max_jobs:
+            raise Busy("合成队列已满，请稍后重试")
+        self.pending += 1
+        try:
+            async with self.lock:
+                chunks = self._generate(request, streaming)
+                try:
+                    yield chunks
+                finally:
+                    # Queue cleanup behind any in-flight native kernel. Never close a
+                    # running generator from another thread or block the event loop.
+                    self.worker.submit(chunks.close)
+        finally:
+            self.pending -= 1
+
+    async def packets(self, chunks, strategy, initial_ms):
+        gate = PlaybackBuffer(strategy, self.rate, initial_ms)
+        loop = asyncio.get_running_loop()
+        while True:
+            start = perf_counter()
+            samples = await loop.run_in_executor(self.worker, next, chunks, None)
+            if samples is None:
+                break
+            for packet in gate.push(pcm16(samples), perf_counter() - start):
+                yield packet
+        for packet in gate.finish():
+            yield packet
+
+
+@asynccontextmanager
+async def running_engine(factory, root, cache_size, max_jobs):
+    worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tts")
+    try:
+        backend = await asyncio.get_running_loop().run_in_executor(worker, factory)
+        engine = Engine(backend, root, worker, cache_size, max_jobs)
+        yield engine
+    finally:
+        await asyncio.to_thread(worker.shutdown)

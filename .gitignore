@@ -1,0 +1,6 @@
+pretrained_models/
+__pycache__/
+demo.wav
+.pytest_cache/
+references/
+outputs/
