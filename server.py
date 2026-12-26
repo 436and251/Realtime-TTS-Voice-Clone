@@ -35,7 +35,7 @@ def main():
     factory = partial(VoxBackend.load, args.device, args.threads)
     app = create_app(factory, Path(__file__).resolve().parent / "references",
                      cache_size=args.cache_size, max_jobs=args.max_jobs)
-    uvicorn.run(app, host="127.0.0.1", port=args.port, ws_max_size=16384)
+    uvicorn.run(app, host="127.0.0.1", port=args.port, ws_max_size=131072)
 
 
 if __name__ == "__main__":

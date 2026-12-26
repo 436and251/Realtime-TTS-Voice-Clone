@@ -13,6 +13,7 @@ class ToneBackend:
     device = "cpu"
 
     def __init__(self):
+        self.utterances = []
         self.preparations = 0
         self.closed = Event()
         self.resume = Event()
@@ -22,6 +23,7 @@ class ToneBackend:
         return transcript or "regular"
 
     def generate(self, text, voice, steps, streaming):
+        self.utterances.append((text, voice))
         try:
             if text == "error":
                 raise RuntimeError("private model details")
@@ -169,3 +171,32 @@ def test_nonlocal_websocket_origin_rejected(service):
         with service[0].websocket_connect("ws://127.0.0.1/v1/speech",
                                           headers={"origin": "https://example.org"}):
             pytest.fail("unexpected accepted connection")
+
+
+def test_http_gate_replaces_whole_request_and_retains_voice(service):
+    client, backend = service
+    response = client.post("/v1/audio/speech", json={
+        "input": "Here's my code: print('secret')", "voice": "amy", "language": "en-US"})
+    assert response.is_success
+    assert response.headers["x-voice-gate"] == "rejected"
+    assert response.content.startswith(b"RIFF")
+    assert backend.utterances == [("Please use natural language.", "regular")]
+
+
+def test_websocket_gate_replaces_base64_before_first_chunk(service):
+    client, backend = service
+    with client.websocket_connect("ws://127.0.0.1/v1/speech") as socket:
+        socket.send_json({"input": "QUJD" * 400, "language": "ja"})
+        assert socket.receive_json()["gate"] == "rejected"
+        assert socket.receive_bytes()
+        assert socket.receive_json()["type"] == "done"
+    assert backend.utterances == [("自然言語を使ってください。", None)]
+
+
+def test_gate_limits_and_plain_text(service):
+    client, backend = service
+    for payload in ({"input": "你好。" * 200}, {"input": "hi", "language": "invalid"}):
+        assert client.post("/v1/audio/speech", json=payload).status_code == 422
+    response = client.post("/v1/audio/speech", json={"input": "Hello!", "language": "ja"})
+    assert response.is_success
+    assert backend.utterances == [("Hello!", None)]

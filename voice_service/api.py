@@ -10,21 +10,38 @@ import wave
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import Response
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .engine import Busy, running_engine
 from .devices import available_devices
+from .gate import SpeechGate
 
 log = logging.getLogger(__name__)
 
 
 class Speech(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    input: str = Field(min_length=1, max_length=500)
+    input: str = Field(min_length=1, max_length=16384, description="可朗读文本最长 500 字符")
+    language: str = Field(default="auto", max_length=32, description="非自然语言提示语种")
     voice: str | None = Field(default=None, min_length=1, max_length=100)
     mode: Literal["auto", "regular", "ultimate"] = "auto"
     steps: int = Field(default=6, ge=1, le=50)
+    _gate: SpeechGate = PrivateAttr()
+
+    @model_validator(mode="after")
+    def check_speech(self):
+        self._gate = SpeechGate.check(self.input, self.language)
+        if not self.rejected and len(self.input) > 500:
+            raise ValueError("可朗读文本最长 500 字符")
+        return self
+
+    @property
+    def rejected(self):
+        return self._gate.rejected
+
+    def spoken_text(self):
+        return self._gate.spoken(self.input)
 
 
 class Stream(Speech):
@@ -39,8 +56,10 @@ def allowed_origin(connection):
 
 async def send_audio(ws, engine, request):
     async with engine.job(request, streaming=True) as chunks:
-        await ws.send_json({"type": "start", "sample_rate": engine.rate,
-                            "format": "pcm_s16le", "channels": 1})
+        header = {"type": "start", "sample_rate": engine.rate, "format": "pcm_s16le", "channels": 1}
+        if request.rejected:
+            header["gate"] = "rejected"
+        await ws.send_json(header)
         async for packet in engine.packets(chunks, request.strategy, request.initial_ms):
             await ws.send_bytes(packet)
     await ws.send_json({"type": "done"})
@@ -117,7 +136,8 @@ def create_app(factory, root, cache_size=10, max_jobs=8):
         except Exception as exc:
             log.exception("Speech inference failed")
             raise HTTPException(500, "语音合成失败") from exc
-        return Response(output.getvalue(), media_type="audio/wav")
+        headers = {"X-Voice-Gate": "rejected"} if request.rejected else {}
+        return Response(output.getvalue(), media_type="audio/wav", headers=headers)
 
     @app.websocket("/v1/speech")
     async def websocket(ws: WebSocket):

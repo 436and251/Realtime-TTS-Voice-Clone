@@ -5,6 +5,7 @@ from pathlib import Path
 from time import perf_counter
 
 from voice_service.backend import VoxBackend
+from voice_service.gate import SpeechGate
 from voice_service.voices import resolve_transcript
 
 
@@ -16,6 +17,7 @@ def parse_args(argv=None):
     parser.add_argument("--mode", choices=("auto", "regular", "ultimate"), default="auto")
     parser.add_argument("--prompt", type=Path, help="参考 WAV，极致克隆需要同名 UTF-8 文本 .txt")
     parser.add_argument("--device", default="auto", help="auto、cpu、cuda、cuda:N 或 mps")
+    parser.add_argument("--language", default="auto", help="非自然语言输入的提示语种，例如 zh、ja、en")
     args = parser.parse_args(argv)
     if not args.text.strip() or args.steps < 1:
         parser.error("请输入非空文本和正整数步数")
@@ -25,6 +27,10 @@ def parse_args(argv=None):
         if args.output.resolve() in (args.prompt.resolve(), args.prompt.with_suffix(".txt").resolve()):
             parser.error("输出路径不能覆盖参考文件")
     try:
+        gate = SpeechGate.check(args.text, args.language)
+        if gate.rejected:
+            args.text = gate.spoken(args.text)
+            print("输入未通过自然语言检查，将合成提示语")
         args.transcript = resolve_transcript(args.mode, args.prompt, args.text.strip())
     except ValueError as exc:
         parser.error(str(exc))

@@ -62,7 +62,25 @@ $json = @{voice="suis"; input="你好，欢迎回来。"; mode="auto"; steps=6} 
 Invoke-WebRequest "$base/v1/audio/speech" -Method Post -ContentType "application/json; charset=utf-8" -Body ([Text.Encoding]::UTF8.GetBytes($json)) -OutFile "speech.wav"
 ```
 
-`GET /v1/status` 可查看已选设备、可用设备、缓存命中次数和任务数量。输入是 1–500 字符，步数范围 1–50。不传 `voice` 时使用 `auto` 生成无参考语音。无效请求返回 422。
+`GET /v1/status` 可查看已选设备、可用设备、缓存命中次数和任务数量。可朗读文本为 1–500 字符，步数范围 1–50。不传 `voice` 时使用 `auto` 生成无参考语音。无效请求返回 422。
+
+### 朗读边界
+
+把正文和交付文件分开处理。建议助手端在生成时遵守下面的约定。
+
+> 只把适合直接朗读的自然语言发送给语音服务。将代码、公式、表格和编码数据保存在合适的 Markdown、HTML 或其他文件中，用一句自然语言说明结果。不要把文件内容或原始路径发送给语音服务。
+
+文件生成、保存和打开由上游应用负责。语音服务不会将拒绝的内容转成文件，也不会解码 Base64。CLI、HTTP 和 WebSocket 在选择克隆模式前检查输入。检测到代码、命令、编码串、数学表达式、链接或结构化标记时，整条输入都会替换为提示语，包括混合输入中的自然语言。仍使用请求指定的声音。
+
+| 入口 | 如何指定提示语种 | 如何识别拒读 |
+| --- | --- | --- |
+| 命令行 | `python -X utf8 generate.py "2+2=4" --language zh -o notice.wav` | 控制台显示未通过检查 |
+| HTTP | `{"input":"2+2=4","language":"en","voice":"suis"}` | 成功合成时为 HTTP 200 WAV，响应头 `X-Voice-Gate: rejected` |
+| WebSocket | `{"input":"2+2=4","language":"ja","voice":"suis"}` | `start` 帧增加 `"gate":"rejected"`，随后返回提示语音频 |
+
+`language` 只控制拒读提示，不翻译正常正文。上述提示分别为“请使用自然语言。”、“Please use natural language.” 和“自然言語を使ってください。”。支持 [30 种提示语](voice_service/notices.py)，可用 `zh-CN`、`en-US` 等地区标签。默认 `auto` 从首个异常片段之前的自然语言推断，无可靠线索时使用中文。纯代码或纯编码没有目标语种，建议客户端明确传入会话语言。
+
+门控采用本地规则，短编码与普通词、公式与日期可能有歧义，无法保证零漏判或零误判。客户端仍应先分离文件和正文。服务允许最多 16,384 字符进行检查，普通正文仍限 500 字符。空输入、超限或未知语种按无效请求处理，不合成提示。
 
 ### WebSocket 流式语音
 

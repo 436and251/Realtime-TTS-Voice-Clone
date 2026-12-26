@@ -40,8 +40,9 @@ class Engine:
 
     def _generate(self, request, streaming):
         path = self.library.find(request.voice) if request.voice is not None else None
-        voice = self.voices.resolve(path, request.mode, request.input)
-        yield from self.backend.generate(request.input, voice, request.steps, streaming)
+        text = request.spoken_text()
+        voice = self.voices.resolve(path, request.mode, text)
+        yield from self.backend.generate(text, voice, request.steps, streaming)
 
     @asynccontextmanager
     async def job(self, request, streaming):
