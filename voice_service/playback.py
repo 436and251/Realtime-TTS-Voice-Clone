@@ -1,6 +1,7 @@
-"""PCM16 playback. Only a successfully drained stream can be restarted."""
+"""PCM16 playback. Restart only after draining or a confirmed device abort."""
 
 import asyncio
+import logging
 from collections import deque
 
 
@@ -69,7 +70,22 @@ class Player:
             # PortAudio requires stop after CallbackStop before restarting.
             self.stream.stop()
         self.started = self.ending = False
-        self.finished.clear()
+        self.finished = asyncio.Event()
+
+    def discard(self):
+        """Stop pending hardware playback before dropping the old PCM queue."""
+        if self.started:
+            try:
+                self.stream.abort(ignore_errors=False)
+            except Exception:
+                logging.getLogger(__name__).warning("Cannot reuse audio device", exc_info=True)
+                return False
+        self.blocks.clear()
+        self.started = self.ending = False
+        # abort() can schedule a delayed finished.set on the event loop.
+        # Its bound method must only signal the previous turn.
+        self.finished = asyncio.Event()
+        return True
 
     def close(self):
         try:

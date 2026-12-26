@@ -121,13 +121,13 @@ python -X utf8 desktop.py --voice suis --language zh
 
 ### 接入桌面助手
 
-在同一个 asyncio 事件循环里复用一个 Speaker。多轮对话可用 `async with Speaker() as speaker:` 包住整个会话，正常排空后复用相同采样率的设备，打断或切换采样率时关闭旧设备，退出上下文时释放。交互命令行默认复用设备。传入异步迭代器，每次产出新增加的文本，保留单词之间的空格。下一轮调用 play 会取消上一轮的发送、接收和播放，断开旧连接。
+在同一个 asyncio 事件循环里复用一个 Speaker。多轮对话可用 `async with Speaker() as speaker:` 包住整个会话，进入时在后台线程初始化音频库，收到服务端采样率后再打开设备。交互命令行默认使用这一模式。正常排空后可复用同采样率的设备。用新回复替换旧回复时，只有成功中止旧流并清空队列后才会复用设备。单独打断正在播放的回复、中止失败、采样率变化或退出上下文时会关闭旧设备。
+
+传入异步迭代器，每次产出新增加的文本，保留单词之间的空格。下一轮调用 play 会取消上一轮的发送、接收和播放，断开旧连接。
 
 ```python
 import asyncio
 from desktop import Speaker
-
-speaker = Speaker()
 
 async def deltas():
     yield "你好，"
@@ -136,9 +136,9 @@ async def deltas():
     yield "今天想做什么？"
 
 async def main():
-    task = speaker.play(deltas(), voice="suis", language="zh")
-    # 在停止按钮或用户开始说话的事件回调中调用 speaker.interrupt()
-    await task
+    async with Speaker() as speaker:
+        # 在停止按钮或用户开始说话的事件回调中调用 speaker.interrupt()
+        await speaker.play(deltas(), voice="suis", language="zh")
 
 asyncio.run(main())
 ```

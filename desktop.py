@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import codecs
+import importlib
 import json
 import sys
 
@@ -18,7 +19,7 @@ async def send_text(ws, deltas):
     await ws.send('{"type":"end"}')
 
 
-async def play_audio(ws, sender, speaker):
+async def play_audio(ws, sender, speaker, owner):
     player = None
     try:
         while True:
@@ -38,11 +39,17 @@ async def play_audio(ws, sender, speaker):
                     return
                 case "done":
                     await player.finish()
-                    if speaker.keep_open:
+                    if speaker.keep_open and speaker.idle_player is None:
                         player.reset()
                         speaker.idle_player = player
                         player = None
                     return
+    except asyncio.CancelledError:
+        if (player is not None and speaker.keep_open and speaker.current is not owner
+                and speaker.idle_player is None and player.discard()):
+            speaker.idle_player = player
+            player = None
+        raise
     finally:
         if player is not None:
             player.close()
@@ -56,6 +63,9 @@ class Speaker:
         self.keep_open = False
 
     async def __aenter__(self):
+        # PortAudio enumerates devices at import. Open the actual stream only
+        # once the server has announced its sample rate.
+        await asyncio.to_thread(importlib.import_module, "sounddevice")
         self.keep_open = True
         return self
 
@@ -90,7 +100,7 @@ class Speaker:
         async with connect(self.url) as ws:
             await ws.send(json.dumps({**options, "type": "start"}))
             sender = asyncio.create_task(send_text(ws, deltas))
-            receiver = asyncio.create_task(play_audio(ws, sender, self))
+            receiver = asyncio.create_task(play_audio(ws, sender, self, asyncio.current_task()))
             try:
                 await asyncio.wait((sender, receiver), return_when=asyncio.FIRST_COMPLETED)
                 if sender.done() and not sender.cancelled():
