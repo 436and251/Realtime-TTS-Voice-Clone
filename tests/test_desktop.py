@@ -22,6 +22,9 @@ class Device:
     def start(self):
         self.started = True
 
+    def stop(self):
+        self.started = False
+
     def abort(self):
         self.aborted = True
 
@@ -189,3 +192,73 @@ def test_rejection_stops_tokens_before_notice_drains(devices, monkeypatch):
         assert devices[0].closed and not devices[0].aborted
 
     asyncio.run(asyncio.wait_for(exercise(), 2))
+
+
+def test_reuse_drained_device_and_reopen_on_rate_change(devices, monkeypatch):
+    async def exercise():
+        connections = [Socket() for _ in range(3)]
+        monkeypatch.setattr(desktop, "connect", lambda url: connections.pop(0))
+        async with desktop.Speaker() as speaker:
+            for rate, data in [(16000, b"first!"), (16000, b"next"), (48000, b"new!")]:
+                ws = connections[0]
+                ws.events.put_nowait(json.dumps({"type": "start", "sample_rate": rate}))
+                ws.events.put_nowait(data)
+                ws.events.put_nowait('{"type":"done"}')
+                task = speaker.play(tokens())
+                while not devices or not devices[-1].started:
+                    await asyncio.sleep(0)
+                assert devices[-1].read(len(data)) == data
+                await task
+                assert not devices[-1].closed
+            assert len(devices) == 2 and devices[0].closed
+        assert devices[1].closed
+
+    asyncio.run(asyncio.wait_for(exercise(), 2))
+
+
+def test_interrupted_device_is_not_recycled(devices, monkeypatch):
+    async def exercise():
+        ws = Socket()
+        monkeypatch.setattr(desktop, "connect", lambda url: ws)
+        async with desktop.Speaker() as speaker:
+            ws.events.put_nowait('{"type":"start","sample_rate":16000}')
+            ws.events.put_nowait(b"old!")
+            task = speaker.play(tokens())
+            while not devices or not devices[0].started:
+                await asyncio.sleep(0)
+            speaker.interrupt()
+            await asyncio.gather(task, return_exceptions=True)
+            assert devices[0].aborted and devices[0].closed
+    asyncio.run(asyncio.wait_for(exercise(), 2))
+
+
+def test_unexpected_device_stop_fails_before_queue_fills(devices):
+    async def exercise():
+        player = Player(16000)
+        await player.write(b"abcd")
+        devices[0].config["finished_callback"]()
+        await asyncio.sleep(0)
+        with pytest.raises(RuntimeError, match="意外停止"):
+            await player.write(b"efgh")
+        with pytest.raises(RuntimeError, match="意外停止"):
+            await player.finish()
+        player.close()
+    asyncio.run(exercise())
+
+
+def test_missing_drain_callback_times_out_and_aborts(devices, monkeypatch):
+    async def exercise():
+        player = Player(16000)
+        await player.write(b"abcd")
+        wait_for = asyncio.wait_for
+
+        async def short_wait(coro, timeout):
+            assert 2 < timeout <= 5
+            return await wait_for(coro, timeout=0)
+
+        monkeypatch.setattr(asyncio, "wait_for", short_wait)
+        with pytest.raises(TimeoutError):
+            await player.finish()
+        player.close()
+        assert devices[0].aborted and devices[0].closed
+    asyncio.run(exercise())

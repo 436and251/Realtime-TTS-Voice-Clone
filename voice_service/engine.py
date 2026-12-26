@@ -3,10 +3,11 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from threading import Event
 from time import perf_counter
 
 from .backend import InferenceBackend
-from .buffer import PlaybackBuffer, pcm16
+from .buffer import MAX_PACKET_BYTES, PlaybackBuffer, pcm16
 from .voices import VoiceCache, VoiceLibrary
 
 
@@ -32,16 +33,21 @@ class Engine:
         return {
             "device": self.backend.device,
             "backend": type(self.backend).__name__,
+            "cuda_graphs": getattr(self.backend, "cuda_graphs", False),
             "sample_rate": self.rate,
             "pending": self.pending,
             "max_jobs": self.max_jobs,
             "cache": self.voices.cached.cache_info()._asdict(),
         }
 
-    def _generate(self, request, streaming):
+    def _generate(self, request, streaming, cancelled):
         path = self.library.find(request.voice) if request.voice is not None else None
         text = request.spoken_text()
+        if cancelled.is_set():
+            return
         voice = self.voices.resolve(path, request.mode, text)
+        if cancelled.is_set():
+            return
         yield from self.backend.generate(text, voice, request.steps, streaming)
 
     @asynccontextmanager
@@ -51,12 +57,14 @@ class Engine:
         self.pending += 1
         try:
             async with self.lock:
-                chunks = self._generate(request, streaming)
+                cancelled = Event()
+                chunks = self._generate(request, streaming, cancelled)
                 try:
                     yield chunks
                 finally:
                     # Queue cleanup behind any in-flight native kernel. Never close a
                     # running generator from another thread or block the event loop.
+                    cancelled.set()
                     self.worker.submit(chunks.close)
         finally:
             self.pending -= 1
@@ -73,14 +81,20 @@ class Engine:
                 yield packet
         for packet in gate.finish():
             yield packet
+            if len(packet) == MAX_PACKET_BYTES:
+                # A writable socket may not suspend while flushing a long sentence.
+                await asyncio.sleep(0)
 
 
 @asynccontextmanager
-async def running_engine(factory, root, cache_size, max_jobs):
+async def running_engine(factory, root, cache_size, max_jobs, warm_voice=None):
     worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tts")
     try:
         backend = await asyncio.get_running_loop().run_in_executor(worker, factory)
         engine = Engine(backend, root, worker, cache_size, max_jobs)
+        if warm_voice is not None:
+            path = engine.library.find(warm_voice)
+            await asyncio.get_running_loop().run_in_executor(worker, engine.voices.warm, path)
         yield engine
     finally:
         await asyncio.to_thread(worker.shutdown)

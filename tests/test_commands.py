@@ -75,3 +75,9 @@ def test_whisper_device_options():
     for device in ("mps", "cuda:-1", "bad"):
         with pytest.raises(ValueError):
             compute_options(device)
+
+
+def test_server_voice_preload_is_explicit():
+    import server
+    assert server.parse_args([]).warm_voice is None
+    assert server.parse_args(["--warm-voice", "amy"]).warm_voice == "amy"

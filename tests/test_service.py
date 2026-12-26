@@ -157,3 +157,109 @@ def test_gate_limits_and_plain_text(service):
     response = client.post("/v1/audio/speech", json={"input": "Hello!", "language": "ja"})
     assert response.is_success
     assert backend.utterances == [("Hello!", None)]
+
+
+def test_cancel_during_prepare_does_not_start_generation(service, monkeypatch):
+    from threading import Event
+    client, backend = service
+    engine = client.app.state.engine
+    entered, release = Event(), Event()
+    resolve = engine.voices.resolve
+
+    def wait_for_prompt(*args):
+        entered.set()
+        assert release.wait(3)
+        return resolve(*args)
+
+    monkeypatch.setattr(engine.voices, "resolve", wait_for_prompt)
+    try:
+        with client.websocket_connect("ws://127.0.0.1/v1/speech") as ws:
+            ws.send_json({"input": "old", "voice": "amy"})
+            assert ws.receive_json()["type"] == "start"
+            assert entered.wait(2)
+            ws.send_json({"type": "cancel"})
+            assert ws.receive_json()["type"] == "cancelled"
+    finally:
+        release.set()
+    assert client.post("/v1/audio/speech", json={"input": "next"}).is_success
+    assert backend.utterances == [("next", None)]
+
+
+def test_warm_voice_populates_both_modes_before_first_request(tmp_path):
+    from fastapi.testclient import TestClient
+    from voice_service.api import create_app
+    from conftest import ToneBackend
+
+    folder = tmp_path / "warm"
+    folder.mkdir()
+    (folder / "prompt.wav").touch()
+    (folder / "prompt.txt").write_text("おはよう。", encoding="utf8")
+    backend = ToneBackend()
+    backend.cuda_graphs = True
+    app = create_app(lambda: backend, tmp_path, warm_voice="warm")
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        assert backend.preparations == 2 and not backend.utterances
+        for mode in ("regular", "ultimate"):
+            response = client.post("/v1/audio/speech", json={
+                "input": "hello", "voice": "warm", "mode": mode})
+            assert response.is_success
+        status = client.get("/v1/status").json()
+        assert status["cuda_graphs"] and status["cache"]["hits"] == 2
+        assert backend.utterances == [("hello", "regular"), ("hello", "おはよう。")]
+
+
+@pytest.mark.parametrize("capacity,transcript", [(1, "hello"), (2, None), (2, "")])
+def test_warm_voice_keeps_regular_when_only_one_entry_possible(tmp_path, capacity, transcript):
+    from fastapi.testclient import TestClient
+    from voice_service.api import create_app
+    from conftest import ToneBackend
+
+    folder = tmp_path / "warm"
+    folder.mkdir()
+    (folder / "prompt.wav").touch()
+    if transcript is not None:
+        (folder / "prompt.txt").write_text(transcript, encoding="utf8")
+    backend = ToneBackend()
+    app = create_app(lambda: backend, tmp_path, cache_size=capacity, warm_voice="warm")
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        assert backend.preparations == 1
+        assert client.post("/v1/audio/speech", json={
+            "input": "hello", "voice": "warm", "mode": "regular"}).is_success
+        assert backend.preparations == 1
+
+
+def test_missing_warm_voice_reports_startup_error(tmp_path):
+    from fastapi.testclient import TestClient
+    from voice_service.api import create_app
+    from conftest import ToneBackend
+
+    with pytest.raises(ValueError, match="找不到参考音频"):
+        with TestClient(create_app(ToneBackend, tmp_path, warm_voice="missing")):
+            pytest.fail("invalid startup voice accepted")
+
+
+@pytest.mark.parametrize("endpoint", ["speech", "dialogue"])
+def test_complete_long_audio_preserves_every_sample(service, monkeypatch, endpoint):
+    import numpy as np
+
+    client, backend = service
+    samples = np.tile(np.array([0., .5, -1.], dtype=np.float32), 176000)
+    monkeypatch.setattr(backend, "rate", 48000)
+    monkeypatch.setattr(backend, "generate", lambda *args: iter([samples]))
+    with client.websocket_connect("ws://127.0.0.1/v1/" + endpoint) as ws:
+        if endpoint == "speech":
+            ws.send_json({"input": "hello", "strategy": "complete"})
+        else:
+            ws.send_json({"type": "start", "strategy": "complete"})
+            ws.send_json({"type": "delta", "text": "hello"})
+            ws.send_json({"type": "end"})
+        assert ws.receive_json()["type"] == "start"
+        if endpoint == "dialogue":
+            assert ws.receive_json()["type"] == "segment"
+        output = bytearray()
+        while len(output) < samples.size * 2:
+            block = ws.receive_bytes()
+            assert 0 < len(block) <= 65536
+            output.extend(block)
+        assert ws.receive_json() == {"type": "done"}
+        assert output == bytes.fromhex("0000 0040 0080") * 176000

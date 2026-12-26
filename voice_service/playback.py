@@ -1,4 +1,4 @@
-"""Single-turn PCM16 playback. Only the audio callback consumes the deque."""
+"""PCM16 playback. Only a successfully drained stream can be restarted."""
 
 import asyncio
 from collections import deque
@@ -8,6 +8,7 @@ class Player:
     def __init__(self, rate):
         import sounddevice as sd
 
+        self.rate = rate
         self.blocks = deque()
         self.block_bytes = 2 * (rate // 50)  # 20 ms of mono PCM16
         self.started = self.ending = False
@@ -46,10 +47,10 @@ class Player:
             raise ValueError("PCM16 数据不完整")
         data = memoryview(pcm)
         for offset in range(0, len(data), self.block_bytes):
-            while len(self.blocks) >= 100:  # At most two seconds ahead
-                if self.finished.is_set():
-                    raise RuntimeError("音频设备意外停止")
+            while len(self.blocks) >= 100 and not self.finished.is_set():
                 await asyncio.sleep(0.01)
+            if self.finished.is_set():
+                raise RuntimeError("音频设备意外停止")
             self.blocks.append(data[offset:offset + self.block_bytes])
             if not self.started:
                 self.stream.start()
@@ -58,7 +59,17 @@ class Player:
     async def finish(self):
         self.ending = True
         if self.started:
-            await self.finished.wait()
+            # Allow for two seconds of queued PCM plus device latency.
+            await asyncio.wait_for(self.finished.wait(), timeout=5)
+            if self.blocks:
+                raise RuntimeError("音频设备意外停止")
+
+    def reset(self):
+        if self.started:
+            # PortAudio requires stop after CallbackStop before restarting.
+            self.stream.stop()
+        self.started = self.ending = False
+        self.finished.clear()
 
     def close(self):
         try:

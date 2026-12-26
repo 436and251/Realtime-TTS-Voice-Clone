@@ -32,7 +32,7 @@ python -m pip check
 | NVIDIA，驱动支持 CUDA 12.8 时 | `uv pip install --torch-backend cu128 -r requirements.txt` | `python server.py --device cuda:0` |
 | Apple Silicon，原生 arm64 Python | `uv pip install -r requirements.txt` | `python server.py --device mps` |
 
-`--device auto` 按当前 PyTorch 的可用设备选择，无法判断剩余显存是否足够。手动指定不可用设备会报错。需要其他 CUDA 版本时选择与驱动及 PyTorch 2.11 匹配的构建。本次真实推理测试在 Windows CPU 上完成，CUDA 和 MPS 仅验证了设备选择逻辑。
+`--device auto` 按当前 PyTorch 的可用设备选择，无法判断剩余显存是否足够。手动指定不可用设备会报错。需要其他 CUDA 版本时选择与驱动及 PyTorch 2.11 匹配的构建。已在 Windows CPU 和 RTX 4060 Laptop 上验证合成，MPS 仅验证设备选择逻辑。
 
 模型保存在 `pretrained_models/VoxCPM2`。缺少必要文件时脚本会从 ModelScope 下载约 5 GB 的权重，已有完整模型时直接从本地加载。
 
@@ -47,6 +47,10 @@ python -X utf8 -u server.py --device auto --port 9880 --threads 8 --cache-size 1
 ```
 
 等待 `Application startup complete`。服务仅监听 127.0.0.1，按 Ctrl+C 关闭。查看 [交互文档](http://127.0.0.1:9880/docs)。同一模型串行生成，等待请求按到达顺序调度。线程参数是 CPU 推理线程上限。队列上限包含运行中的请求，超出时 HTTP 返回 429。
+
+常驻 CUDA 服务默认在启动时合并语音编解码器的固定权重归一化计算，预热 6 步流式推理并捕获固定形状的 CUDA 图。采样、文本预填充和有状态音频解码仍由原模型执行。形状不匹配时走原计算，图捕获失败或预热输出不一致时放弃整组图。用 `GET /v1/status` 的 `cuda_graphs` 确认是否启用。显存紧张或需要对照测试时传 `--no-cuda-graphs` 关闭上述启动优化。单次生成、CPU 和 MPS 不启用这些优化。
+
+可选 `python server.py --device cuda:0 --warm-voice suis` 将常用声音的首次编码移到启动阶段。请替换为已有声音目录名。先缓存普通模式，有有效转写且缓存容量至少为 2 时再缓存极致模式。指定的模板不存在会导致启动失败。不指定时仍按需编码。
 
 声音库以目录名为 ID。新增 `references/<名字>/prompt.wav` 后即可使用。首次请求按需编码，LRU 按模型实例、文件路径、音频修改时间、大小、文件编号和实际使用的转写区分特征。两种模式各占一项，默认最多 10 项。退出即释放，不保存合成音频或特征文件。手动替换同名同大小音频时不要保留原修改时间。
 
@@ -99,9 +103,9 @@ Invoke-WebRequest "$base/v1/audio/speech" -Method Post -ContentType "application
 | realtime | 首块生成后立即发送 |
 | buffered | 累积到 initial_ms 毫秒或生成结束 |
 | complete | 当前整句生成完成 |
-| auto | 用前三块的生成耗时除以音频时长估计 RTF。低于 0.8 立即发，0.8 到 1 之间预缓冲，达到 1 等整句生成完再发 |
+| auto | 收到第三块时，用第二、三块的生成耗时除以对应音频时长估计 RTF。低于 0.8 立即发，0.8 到 1 之间预缓冲，达到 1 等整句生成完再发 |
 
-首块计时包含首次参考编码。以上策略也适用于增量对话的每个分段。CPU 合成慢于播放时，建议保留 auto 减少句内断续，句间仍可能有等待。
+首块可能包含参考编码与文本预填充，因此不计入稳态速度。整句或预缓冲积累的音频按最多 64 KiB 分包发送。以上策略也适用于增量对话的每个分段。CPU 合成慢于播放时，建议保留 auto 减少句内断续，句间仍可能有等待。
 
 ## 实时对话和打断
 
@@ -117,7 +121,7 @@ python -X utf8 desktop.py --voice suis --language zh
 
 ### 接入桌面助手
 
-在同一个 asyncio 事件循环里复用一个 Speaker。传入异步迭代器，每次产出新增加的文本，保留单词之间的空格。下一轮调用 play 会取消上一轮的发送、接收和播放，断开旧连接。
+在同一个 asyncio 事件循环里复用一个 Speaker。多轮对话可用 `async with Speaker() as speaker:` 包住整个会话，正常排空后复用相同采样率的设备，打断或切换采样率时关闭旧设备，退出上下文时释放。交互命令行默认复用设备。传入异步迭代器，每次产出新增加的文本，保留单词之间的空格。下一轮调用 play 会取消上一轮的发送、接收和播放，断开旧连接。
 
 ```python
 import asyncio

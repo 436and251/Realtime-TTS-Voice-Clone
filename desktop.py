@@ -18,7 +18,7 @@ async def send_text(ws, deltas):
     await ws.send('{"type":"end"}')
 
 
-async def play_audio(ws, sender):
+async def play_audio(ws, sender, speaker):
     player = None
     try:
         while True:
@@ -29,7 +29,7 @@ async def play_audio(ws, sender):
             event = json.loads(frame)
             match event["type"]:
                 case "start":
-                    player = Player(event["sample_rate"])
+                    player = speaker.take_player(event["sample_rate"])
                 case "segment" if event.get("gate") == "rejected":
                     sender.cancel()
                 case "error":
@@ -38,6 +38,10 @@ async def play_audio(ws, sender):
                     return
                 case "done":
                     await player.finish()
+                    if speaker.keep_open:
+                        player.reset()
+                        speaker.idle_player = player
+                        player = None
                     return
     finally:
         if player is not None:
@@ -48,6 +52,29 @@ class Speaker:
     def __init__(self, port=9880):
         self.url = f"ws://127.0.0.1:{port}/v1/dialogue"
         self.current = None
+        self.idle_player = None
+        self.keep_open = False
+
+    async def __aenter__(self):
+        self.keep_open = True
+        return self
+
+    async def __aexit__(self, *exc):
+        self.keep_open = False
+        self.interrupt()
+        if self.current:
+            await asyncio.gather(self.current, return_exceptions=True)
+        if self.idle_player:
+            self.idle_player.close()
+            self.idle_player = None
+
+    def take_player(self, rate):
+        player, self.idle_player = self.idle_player, None
+        if player is not None:
+            if player.rate == rate:
+                return player
+            player.close()
+        return Player(rate)
 
     def interrupt(self):
         if self.current and not self.current.done():
@@ -63,7 +90,7 @@ class Speaker:
         async with connect(self.url) as ws:
             await ws.send(json.dumps({**options, "type": "start"}))
             sender = asyncio.create_task(send_text(ws, deltas))
-            receiver = asyncio.create_task(play_audio(ws, sender))
+            receiver = asyncio.create_task(play_audio(ws, sender, self))
             try:
                 await asyncio.wait((sender, receiver), return_when=asyncio.FIRST_COMPLETED)
                 if sender.done() and not sender.cancelled():
@@ -109,9 +136,12 @@ async def console():
         await speaker.play(pipe_tokens(sys.stdin.buffer), **options)
         return
     print("输入新回复并回车可替换当前语音，/stop 打断，/quit 退出。")
-    try:
+    async with speaker:
         while True:
-            line = (await asyncio.to_thread(input, "> ")).strip()
+            try:
+                line = (await asyncio.to_thread(input, "> ")).strip()
+            except EOFError:
+                break
             if line == "/quit":
                 break
             if line == "/stop":
@@ -119,12 +149,6 @@ async def console():
             elif line:
                 task = speaker.play(line_tokens(line), **options)
                 task.add_done_callback(report)
-    except EOFError:
-        pass
-    finally:
-        speaker.interrupt()
-        if speaker.current:
-            await asyncio.gather(speaker.current, return_exceptions=True)
 
 
 if __name__ == "__main__":

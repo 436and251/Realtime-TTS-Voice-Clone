@@ -25,6 +25,7 @@ class VoxBackend:
         self.model = model
         self.device = device
         self.rate = model.sample_rate
+        self.cuda_graphs = False
 
     @classmethod
     def load(cls, requested="auto", threads=8):
@@ -44,6 +45,20 @@ class VoxBackend:
             str(folder), device=device, optimize=False, load_denoiser=False
         )
         return cls(model.tts_model, device)
+
+    @classmethod
+    def resident(cls, requested, threads, cuda_graphs=True):
+        backend = cls.load(requested, threads)
+        if cuda_graphs and backend.device.startswith("cuda:"):
+            import torch
+            from .cuda_graphs import accelerate, fold_weights
+
+            with torch.cuda.device(backend.device), torch.inference_mode():
+                fold_weights(backend.model.audio_vae)
+                torch.cuda.empty_cache()
+                backend.cuda_graphs = accelerate(backend)
+                torch.cuda.empty_cache()
+        return backend
 
     def prepare(self, path, transcript):
         options = {"reference_wav_path": str(path)}

@@ -63,10 +63,10 @@ async def handle_stream(ws, engine):
         await asyncio.gather(output, control, return_exceptions=True)
 
 
-def create_app(factory, root, cache_size=10, max_jobs=8):
+def create_app(factory, root, cache_size=10, max_jobs=8, warm_voice=None):
     @asynccontextmanager
     async def lifespan(app):
-        async with running_engine(factory, root, cache_size, max_jobs) as engine:
+        async with running_engine(factory, root, cache_size, max_jobs, warm_voice) as engine:
             app.state.engine = engine
             try:
                 yield

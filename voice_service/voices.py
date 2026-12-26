@@ -56,6 +56,13 @@ class VoiceLibrary:
         return sorted(names)
 
 
+def read_transcript(path):
+    try:
+        return path.with_suffix(".txt").read_text(encoding="utf-8-sig").strip()
+    except (OSError, UnicodeError):
+        return ""
+
+
 def resolve_transcript(mode, path, target):
     """Only ultimate cloning passes a transcript to the model."""
     if path is None:
@@ -64,14 +71,10 @@ def resolve_transcript(mode, path, target):
         return None
     if mode == "regular":
         return None
-    transcript = path.with_suffix(".txt")
-    try:
-        text = transcript.read_text(encoding="utf-8-sig").strip()
-    except (OSError, UnicodeError):
-        text = ""
+    text = read_transcript(path)
     if mode == "ultimate":
         if not text:
-            raise ValueError(f"极致克隆需要有效的 UTF-8 转写文件 {transcript.name}")
+            raise ValueError(f"极致克隆需要有效的 UTF-8 转写文件 {path.with_suffix('.txt').name}")
         return text
     if not text:
         return None
@@ -93,6 +96,14 @@ class VoiceCache:
         text = resolve_transcript(mode, path, target)
         if path is None:
             return None
+        return self._features(path, text)
+
+    def warm(self, path):
+        self._features(path, None)
+        if self.cached.cache_info().maxsize > 1 and (text := read_transcript(path)):
+            self._features(path, text)
+
+    def _features(self, path, text):
         path = path.resolve()
         if not path.is_file():
             raise ValueError(f"找不到参考音频 {path.name}")
