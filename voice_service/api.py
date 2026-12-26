@@ -5,48 +5,19 @@ import json
 from contextlib import asynccontextmanager
 from io import BytesIO
 import logging
-from typing import Literal
 import wave
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import Response
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, model_validator
+from pydantic import ValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .engine import Busy, running_engine
 from .devices import available_devices
-from .gate import SpeechGate
+from .dialogue import handle_dialogue
+from .requests import Speech, Stream
 
 log = logging.getLogger(__name__)
-
-
-class Speech(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    input: str = Field(min_length=1, max_length=16384, description="可朗读文本最长 500 字符")
-    language: str = Field(default="auto", max_length=32, description="非自然语言提示语种")
-    voice: str | None = Field(default=None, min_length=1, max_length=100)
-    mode: Literal["auto", "regular", "ultimate"] = "auto"
-    steps: int = Field(default=6, ge=1, le=50)
-    _gate: SpeechGate = PrivateAttr()
-
-    @model_validator(mode="after")
-    def check_speech(self):
-        self._gate = SpeechGate.check(self.input, self.language)
-        if not self.rejected and len(self.input) > 500:
-            raise ValueError("可朗读文本最长 500 字符")
-        return self
-
-    @property
-    def rejected(self):
-        return self._gate.rejected
-
-    def spoken_text(self):
-        return self._gate.spoken(self.input)
-
-
-class Stream(Speech):
-    strategy: Literal["auto", "realtime", "buffered", "complete"] = "auto"
-    initial_ms: int = Field(default=500, ge=1, le=10000)
 
 
 def allowed_origin(connection):
@@ -139,6 +110,7 @@ def create_app(factory, root, cache_size=10, max_jobs=8):
         headers = {"X-Voice-Gate": "rejected"} if request.rejected else {}
         return Response(output.getvalue(), media_type="audio/wav", headers=headers)
 
+    @app.websocket("/v1/dialogue")
     @app.websocket("/v1/speech")
     async def websocket(ws: WebSocket):
         if not allowed_origin(ws):
@@ -146,7 +118,8 @@ def create_app(factory, root, cache_size=10, max_jobs=8):
             return
         await ws.accept()
         try:
-            await handle_stream(ws, app.state.engine)
+            handler = handle_dialogue if ws.url.path.endswith("/dialogue") else handle_stream
+            await handler(ws, app.state.engine)
         except WebSocketDisconnect:
             return
         except ValidationError:

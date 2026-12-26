@@ -1,0 +1,101 @@
+"""One cancellable assistant reply per WebSocket."""
+
+import asyncio
+import json
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from .notices import language_code
+from .requests import Options, Stream, Timing
+from .segmentation import Segmenter
+
+
+class Start(Options, Timing):
+    type: Literal["start"]
+
+    @field_validator("language")
+    @classmethod
+    def validate_language(cls, value):
+        language_code(value)
+        return value
+
+
+class Delta(BaseModel):
+    # Whitespace-only chunks can separate two words.
+    model_config = ConfigDict(extra="forbid")
+    type: Literal["delta"]
+    text: str = Field(max_length=16384)
+
+
+async def receive_text(ws, queue):
+    parser = Segmenter()
+    remaining = 16384
+    ended = False
+    while True:
+        frame = await ws.receive()
+        if frame["type"] == "websocket.disconnect":
+            return None
+        if not frame.get("text"):
+            raise ValueError("需要 JSON 文本帧")
+        message = json.loads(frame["text"])
+        if message == {"type": "cancel"}:
+            return "cancelled"
+        if ended:
+            raise ValueError("end 后只接受 cancel")
+        if message in ({"type": "flush"}, {"type": "end"}):
+            parts = parser.flush()
+            ended = message["type"] == "end"
+        else:
+            delta = Delta.model_validate(message)
+            remaining -= len(delta.text)
+            if remaining < 0:
+                raise ValueError("单次回复超过 16384 字符")
+            parts = parser.feed(delta.text)
+        # Admission must never block the reader behind a pending cancel.
+        if queue.qsize() + len(parts) > 128:
+            raise ValueError("待合成分段超过 128 段")
+        for part in parts:
+            queue.put_nowait(part)
+        if ended:
+            queue.put_nowait(None)
+
+
+async def synthesize(ws, engine, queue, options):
+    index = 0
+    while (text := await queue.get()) is not None:
+        request = Stream(input=text, **options)
+        event = {"type": "segment", "index": index}
+        if request.rejected:
+            event["gate"] = "rejected"
+        async with engine.job(request, streaming=True) as chunks:
+            await ws.send_json(event)
+            async for pcm in engine.packets(chunks, request.strategy, request.initial_ms):
+                await ws.send_bytes(pcm)
+        if request.rejected:
+            # Do not speak the rest of a multi-line code block.
+            break
+        index += 1
+    return "done"
+
+
+async def handle_dialogue(ws, engine):
+    first = await ws.receive()
+    if first["type"] == "websocket.disconnect":
+        return
+    start = Start.model_validate_json(first.get("text") or "")
+    options = start.model_dump(exclude={"type"})
+    await ws.send_json({"type": "start", "sample_rate": engine.rate,
+                        "format": "pcm_s16le", "channels": 1})
+    queue = asyncio.Queue()
+    reader = asyncio.create_task(receive_text(ws, queue))
+    writer = asyncio.create_task(synthesize(ws, engine, queue, options))
+    try:
+        await asyncio.wait((reader, writer), return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        reader.cancel()
+        writer.cancel()
+        await asyncio.gather(reader, writer, return_exceptions=True)
+    result = writer.result() if reader.cancelled() else reader.result()
+    if result:
+        await ws.send_json({"type": result})

@@ -70,7 +70,7 @@ Invoke-WebRequest "$base/v1/audio/speech" -Method Post -ContentType "application
 
 > 只把适合直接朗读的自然语言发送给语音服务。将代码、公式、表格和编码数据保存在合适的 Markdown、HTML 或其他文件中，用一句自然语言说明结果。不要把文件内容或原始路径发送给语音服务。
 
-文件生成、保存和打开由上游应用负责。语音服务不会将拒绝的内容转成文件，也不会解码 Base64。CLI、HTTP 和 WebSocket 在选择克隆模式前检查输入。检测到代码、命令、编码串、数学表达式、链接或结构化标记时，整条输入都会替换为提示语，包括混合输入中的自然语言。仍使用请求指定的声音。
+文件生成、保存和打开由上游应用负责。语音服务不会将拒绝的内容转成文件，也不会解码 Base64。generate.py、HTTP 和 /v1/speech 在选择克隆模式前检查整条输入。检测到代码、命令、编码串、数学表达式、链接或结构化标记时，整条输入都会替换为提示语，包括混合输入中的自然语言。仍使用请求指定的声音。增量对话按下文规则逐段检查。
 
 | 入口 | 如何指定提示语种 | 如何识别拒读 |
 | --- | --- | --- |
@@ -101,7 +101,62 @@ Invoke-WebRequest "$base/v1/audio/speech" -Method Post -ContentType "application
 | complete | 当前整句生成完成 |
 | auto | 用前三块的生成耗时除以音频时长估计 RTF。低于 0.8 立即发，0.8 到 1 之间预缓冲，达到 1 等整句生成完再发 |
 
-首块计时包含首次参考编码。以上是每句独立的发送策略，不能保证跨句连续播放。当前需要助手端先切句，尚不接收逐 token 增量输入。
+首块计时包含首次参考编码。以上策略也适用于增量对话的每个分段。CPU 合成慢于播放时，建议保留 auto 减少句内断续，句间仍可能有等待。
+
+## 实时对话和打断
+
+按上文启动服务，另开一个终端运行桌面客户端。需要默认音频输出设备，Linux 播放端还需要 PortAudio。已有环境可运行 `python -m pip install "sounddevice>=0.5,<1"`。
+
+```powershell
+Set-Location 'D:\Code-Programmes\voice-maker'
+& "$HOME\.venvs\py312\Scripts\Activate.ps1"
+python -X utf8 desktop.py --voice suis --language zh
+```
+
+输入一段话并回车，随时输入新回复替换当前语音，输入 `/stop` 停止，`/quit` 退出。省略 `--voice suis` 可使用基础声音。只在内存中播放。上游程序也可以把一轮 UTF-8 增量文本写入 `python -X utf8 desktop.py --stdin --voice suis` 的标准输入，及时刷新输出，关闭管道表示本轮结束。
+
+### 接入桌面助手
+
+在同一个 asyncio 事件循环里复用一个 Speaker。传入异步迭代器，每次产出新增加的文本，保留单词之间的空格。下一轮调用 play 会取消上一轮的发送、接收和播放，断开旧连接。
+
+```python
+import asyncio
+from desktop import Speaker
+
+speaker = Speaker()
+
+async def deltas():
+    yield "你好，"
+    yield "欢迎回来。"
+    await asyncio.sleep(1)  # 模拟等待模型继续输出
+    yield "今天想做什么？"
+
+async def main():
+    task = speaker.play(deltas(), voice="suis", language="zh")
+    # 在停止按钮或用户开始说话的事件回调中调用 speaker.interrupt()
+    await task
+
+asyncio.run(main())
+```
+
+正常完成时任务会等待声卡排空。主动打断时任务收到 `asyncio.CancelledError`。播放器按顺序最多缓存两秒 PCM，队列满时暂停取包，缺数据时填静音。打断会丢弃队列，已经播放的声音无法撤回，底层推理在当前计算块结束后释放。麦克风活动检测和大模型调用由助手提供。
+
+### 增量协议
+
+每轮新建 `ws://127.0.0.1:9880/v1/dialogue` 连接。以下每行是独立的 JSON 文本帧。
+
+```jsonl
+{"type":"start","voice":"suis","language":"zh","strategy":"auto","mode":"auto","steps":6}
+{"type":"delta","text":"你好，"}
+{"type":"delta","text":"欢迎回来。下一句"}
+{"type":"delta","text":"没有句号"}
+{"type":"end"}
+```
+
+- 服务先发 `start` 声明采样率和 PCM 格式。每段先发 `segment` 和从 0 起的 `index`，随后发送二进制 PCM。全部发送完毕返回 `done`，失败返回 `error` 和 `message`。
+- 中文句末标点和换行触发合成，长句优先按停顿切分，识别小数和常见英文缩写。最多每段 240 字符，每轮 16,384 字符，最多积压 128 段。超限返回错误。
+- 没有句末标点时可用 `{"type":"flush"}` 提交当前片段并继续输入。`end` 提交尾句并停止收文。合成期间即使已发 end 也可发 `{"type":"cancel"}`，服务丢弃剩余任务并返回 `cancelled`。同时在本地停止播放。
+- 门控检查拼好的每段。首次拒读的 `segment` 带 `"gate":"rejected"`，仅合成一次对应语言的提示语并结束本轮。之前的合法片段可能已播出。需要整条拒读时，请收齐文本后使用整句接口。
 
 ## 参考素材和共享工具
 
