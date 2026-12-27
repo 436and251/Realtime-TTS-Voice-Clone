@@ -7,7 +7,7 @@ from io import BytesIO
 import logging
 import wave
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import Response
 from pydantic import ValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -15,6 +15,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .engine import Busy, running_engine
 from .devices import available_devices
 from .dialogue import handle_dialogue
+from .delivery import deliver
 from .requests import Speech, Stream
 
 log = logging.getLogger(__name__)
@@ -26,13 +27,10 @@ def allowed_origin(connection):
 
 
 async def send_audio(ws, engine, request):
-    async with engine.job(request, streaming=True) as chunks:
-        header = {"type": "start", "sample_rate": engine.rate, "format": "pcm_s16le", "channels": 1}
-        if request.rejected:
-            header["gate"] = "rejected"
-        await ws.send_json(header)
-        async for packet in engine.packets(chunks, request.strategy, request.initial_ms):
-            await ws.send_bytes(packet)
+    header = {"type": "start", "sample_rate": engine.rate, "format": "pcm_s16le", "channels": 1}
+    if request.rejected:
+        header["gate"] = "rejected"
+    await deliver(ws, engine, request, header)
     await ws.send_json({"type": "done"})
 
 
@@ -63,6 +61,12 @@ async def handle_stream(ws, engine):
         await asyncio.gather(output, control, return_exceptions=True)
 
 
+async def wait_for_disconnect(connection):
+    # FastAPI has already consumed the entire JSON request body.
+    while (await connection.receive())["type"] != "http.disconnect":
+        pass
+
+
 def create_app(factory, root, cache_size=10, max_jobs=8, warm_voice=None):
     @asynccontextmanager
     async def lifespan(app):
@@ -90,8 +94,7 @@ def create_app(factory, root, cache_size=10, max_jobs=8, warm_voice=None):
     def voices():
         return app.state.engine.library.names()
 
-    @app.post("/v1/audio/speech")
-    async def speech(request: Speech):
+    async def render_wav(request: Speech):
         engine = app.state.engine
         output = BytesIO()
         try:
@@ -110,6 +113,21 @@ def create_app(factory, root, cache_size=10, max_jobs=8, warm_voice=None):
         headers = {"X-Voice-Gate": "rejected"} if request.rejected else {}
         return Response(output.getvalue(), media_type="audio/wav", headers=headers)
 
+    @app.post("/v1/audio/speech")
+    async def speech(request: Speech, connection: Request):
+        disconnect = asyncio.create_task(wait_for_disconnect(connection))
+        output = asyncio.create_task(render_wav(request))
+        try:
+            await asyncio.wait((disconnect, output), return_when=asyncio.FIRST_COMPLETED)
+            if output.done():
+                return output.result()
+            disconnect.result()
+            return Response(status_code=499)
+        finally:
+            disconnect.cancel()
+            output.cancel()
+            await asyncio.gather(disconnect, output, return_exceptions=True)
+
     @app.websocket("/v1/dialogue")
     @app.websocket("/v1/speech")
     async def websocket(ws: WebSocket):
@@ -121,6 +139,13 @@ def create_app(factory, root, cache_size=10, max_jobs=8, warm_voice=None):
             handler = handle_dialogue if ws.url.path.endswith("/dialogue") else handle_stream
             await handler(ws, app.state.engine)
         except WebSocketDisconnect:
+            return
+        except TimeoutError:
+            try:
+                async with asyncio.timeout(1):
+                    await ws.close(code=1013)
+            except (TimeoutError, WebSocketDisconnect):
+                pass
             return
         except ValidationError:
             await ws.send_json({"type": "error", "message": "无效的合成请求"})

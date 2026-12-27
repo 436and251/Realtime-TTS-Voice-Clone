@@ -6,7 +6,9 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from .buffer import ClauseJoin
 from .notices import language_code
+from .delivery import deliver
 from .requests import Options, Stream, Timing
 from .segmentation import Segmenter
 
@@ -28,8 +30,8 @@ class Delta(BaseModel):
     text: str = Field(max_length=16384)
 
 
-async def receive_text(ws, queue):
-    parser = Segmenter()
+async def receive_text(ws, queue, strategy):
+    parser = Segmenter(early_clause=strategy == "realtime")
     remaining = 16384
     ended = False
     while True:
@@ -56,22 +58,42 @@ async def receive_text(ws, queue):
         if queue.qsize() + len(parts) > 128:
             raise ValueError("待合成分段超过 128 段")
         for part in parts:
-            queue.put_nowait(part)
+            queue.put_nowait((part, parser.early))
         if ended:
             queue.put_nowait(None)
 
 
+async def deliver_clause(ws, engine, request, event, join):
+    adjust = join.tail if event["index"] == 0 else join.head
+    heard = False
+
+    def checked(pcm):
+        nonlocal heard
+        output = adjust(pcm)
+        heard = heard or join.audible(output)
+        return output
+
+    await deliver(ws, engine, request, event, checked)
+    if not heard:
+        # The segment header and quiet PCM are already on the wire.
+        await deliver(ws, engine, request, None, checked)
+        if not heard:
+            raise ValueError("连续两次合成未检测到有效音频")
+
+
 async def synthesize(ws, engine, queue, options):
     index = 0
-    while (text := await queue.get()) is not None:
+    join = ClauseJoin(engine.rate)
+    while (part := await queue.get()) is not None:
+        text, early = part
         request = Stream(input=text, **options)
         event = {"type": "segment", "index": index}
         if request.rejected:
             event["gate"] = "rejected"
-        async with engine.job(request, streaming=True) as chunks:
-            await ws.send_json(event)
-            async for pcm in engine.packets(chunks, request.strategy, request.initial_ms):
-                await ws.send_bytes(pcm)
+        if early and index < 2 and not request.rejected:
+            await deliver_clause(ws, engine, request, event, join)
+        else:
+            await deliver(ws, engine, request, event)
         if request.rejected:
             # Do not speak the rest of a multi-line code block.
             break
@@ -88,7 +110,7 @@ async def handle_dialogue(ws, engine):
     await ws.send_json({"type": "start", "sample_rate": engine.rate,
                         "format": "pcm_s16le", "channels": 1})
     queue = asyncio.Queue()
-    reader = asyncio.create_task(receive_text(ws, queue))
+    reader = asyncio.create_task(receive_text(ws, queue, start.strategy))
     writer = asyncio.create_task(synthesize(ws, engine, queue, options))
     try:
         await asyncio.wait((reader, writer), return_when=asyncio.FIRST_COMPLETED)
