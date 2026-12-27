@@ -10,6 +10,7 @@ from weakref import ref
 import numpy as np
 
 from .devices import available_devices, select_device
+from .seeds import seeded
 
 MAX_CONTEXT_PATCHES = 48
 
@@ -30,6 +31,10 @@ class Continuation:
     text: str = ""
     source: ref | None = None
     features: object = None
+    path: Path | None = None
+    language: str = "auto"
+    rng: tuple | None = None
+    started: bool = False
 
 
 class VoxBackend:
@@ -79,6 +84,10 @@ class VoxBackend:
         return self.model.build_prompt_cache(**options)
 
     def generate_linked(self, text, voice, steps, link):
+        with seeded(link, voice, text, steps, self.device):
+            yield from self._clauses(text, voice, steps, link)
+
+    def _clauses(self, text, voice, steps, link):
         # Do not turn reference-only cloning into continuation. It can carry
         # accidental accents or singing from one clause to the next.
         if (not voice or voice.get("mode") != "ref_continuation"

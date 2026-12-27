@@ -102,11 +102,12 @@ class LeadingTrim:
                 self.previous = now
                 return b""
         self.started = True
-        # Preserve extra existing padding when slow inference and device
-        # prefetch would consume the first packet before the next one arrives.
-        minimum = 14
-        if self.previous is not None and now - self.previous > 0.14:
-            minimum = min(26, round((now - self.previous) * 100) + 6)
+        # Budget 50 ms of device prefetch plus 10 ms of scheduling jitter.
+        # Keep existing samples only. Never delay speech waiting for a packet.
+        minimum = 16
+        if self.previous is not None:
+            interval = ceil(round((now - self.previous) * 100, 6))
+            minimum = min(26, max(14, interval + 6))
         prefix = self.pending + pcm[:offset]
         guard = 8 * self.window
         # Save 40 ms only when the discarded part is at the noise floor.

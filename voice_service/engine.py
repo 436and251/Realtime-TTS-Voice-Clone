@@ -49,6 +49,8 @@ class Engine:
         if cancelled.is_set():
             return
         if link is not None and hasattr(self.backend, "generate_linked"):
+            link.path = path
+            link.language = request.language
             yield from self.backend.generate_linked(text, voice, request.steps, link)
         else:
             yield from self.backend.generate(text, voice, request.steps, streaming)

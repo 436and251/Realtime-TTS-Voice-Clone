@@ -144,3 +144,18 @@ def test_keep_full_guard_for_low_level_breath_before_attack():
     assert trim(bytes(320 * 12) + breath) == b""
     attack = b"\x20\x02" * 1920
     assert trim(bytes(320 * 4) + attack) == breath + bytes(320 * 4) + attack
+
+@pytest.mark.parametrize("interval,expected", [(0.119, 18), (0.121, 19), (0.14, 20), (0.40, 26)])
+def test_keep_device_and_jitter_reserve_for_normal_packet_times(monkeypatch, interval, expected):
+    ticks = iter([0., interval])
+    monkeypatch.setattr(buffer, "monotonic", lambda: next(ticks))
+    trim = buffer.LeadingTrim(48000)
+    window = bytes(960)
+    assert trim(window * 16) == b""
+    voice = b"\x40\x01" * 480 * 10
+    assert trim(window * 6 + voice) == window * (expected - 10) + voice
+
+
+def test_first_packet_without_speed_estimate_keeps_available_160ms():
+    pcm = bytes(960 * 10) + b"\x40\x01" * 480 * 6
+    assert buffer.LeadingTrim(48000)(pcm) == pcm
