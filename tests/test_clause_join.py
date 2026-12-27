@@ -79,3 +79,45 @@ def test_moderate_playback_reserve_still_allows_shortening(monkeypatch):
     join.tail(VOICE * 100)
     monkeypatch.setattr(buffer, "monotonic", lambda: 1.7)
     assert join.head(QUIET * 30 + VOICE) == QUIET * 8 + VOICE
+
+
+def test_replenish_only_missing_reserve_and_restore_internal_pause(monkeypatch):
+    now = 1.
+    monkeypatch.setattr(buffer, "monotonic", lambda: now)
+    join = buffer.ClauseJoin(16000)
+    join.tail(VOICE * 100)
+    assert join.tail(QUIET * 50) == QUIET * 22
+    now = 2.10  # 120 ms of buffered audio remain
+    assert join.tail(QUIET * 16) == QUIET * 12
+    assert join.tail(VOICE) == QUIET * 32 + VOICE
+
+
+def test_second_voice_already_buffered_can_trim_even_if_reserve_is_low(monkeypatch):
+    now = 1.
+    monkeypatch.setattr(buffer, "monotonic", lambda: now)
+    join = buffer.ClauseJoin(16000)
+    join.tail(VOICE * 100)
+    now = 1.88
+    assert join.head(QUIET * 25 + VOICE * 20) == QUIET * 8 + VOICE * 20
+
+
+def test_head_does_not_drop_a_soft_consonant():
+    join = buffer.ClauseJoin(16000)
+    join.tail(VOICE * 100)
+    soft = b"\x0c\0" * 160
+    assert join.head(QUIET * 20 + soft * 12 + VOICE) == QUIET * 8 + soft * 12 + VOICE
+
+
+def test_second_clause_skips_isolated_decoder_click_but_keeps_quiet_attack():
+    join = buffer.ClauseJoin(16000)
+    join.tail(VOICE * 100)
+    spike = bytes(940) + b"\x28\x01" * 10 + bytes(4160)
+    assert join.head(spike) == b""
+    assert join.head(QUIET * 9 + VOICE) == QUIET * 8 + VOICE
+
+
+def test_isolated_click_and_voice_can_share_a_single_packet():
+    join = buffer.ClauseJoin(16000)
+    join.tail(VOICE * 100)
+    spike = bytes(940) + b"\x28\x01" * 10 + bytes(320 * 9)
+    assert join.head(spike + VOICE * 4) == bytes(320 * 8) + VOICE * 4

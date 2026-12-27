@@ -67,8 +67,17 @@ def _record(fn, samples, key):
     return observe
 
 
+def _solver_wrapper(solver, run):
+    def solve(x, t_span, mu, cond, cfg_value=1., use_cfg_zero_star=True):
+        if len(t_span) == 7 and cfg_value == 2. and use_cfg_zero_star:
+            return run(x, t_span, mu, cond)
+        return solver(x, t_span, mu, cond, cfg_value, use_cfg_zero_star)
+
+    return solve
+
+
 def accelerate(backend, capture=capture_step):
-    """Prepare all four operations before installing any graph on the model."""
+    """Install the core graphs together, with optional six-step solver replay."""
     model = backend.model
     samples = {}
     try:
@@ -79,6 +88,16 @@ def accelerate(backend, capture=capture_step):
             (model.feat_decoder.estimator, "forward"),
         )
         with ExitStack() as restore:
+            decoder = model.feat_decoder
+            solver = getattr(decoder, "solve_euler", None)
+            if solver is not None:
+                # Keep noise generation outside capture. Only the six fixed
+                # solver steps share a graph, with fresh tensors each call.
+                def six_steps(x, t_span, mu, cond):
+                    return solver(x, t_span, mu, cond, 2., True)
+
+                restore.callback(setattr, decoder, "solve_euler", solver)
+                decoder.solve_euler = _solver_wrapper(solver, _record(six_steps, samples, "solve"))
             for index, (module, name) in enumerate(targets):
                 fn = getattr(module, name)
                 restore.callback(setattr, module, name, fn)
@@ -94,6 +113,12 @@ def accelerate(backend, capture=capture_step):
         log.warning("CUDA graph warmup failed, using eager inference", exc_info=True)
         return False
 
+    if "solve" in samples:
+        try:
+            replay = capture(six_steps, *samples["solve"])
+            decoder.solve_euler = _solver_wrapper(solver, replay)
+        except (RuntimeError, TypeError):
+            log.warning("Using individual estimator graphs", exc_info=True)
     for (module, name), replay in zip(targets, replacements):
         setattr(module, name, replay)
     return True

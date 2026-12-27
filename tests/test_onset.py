@@ -129,3 +129,18 @@ def test_slow_second_packet_preserves_extra_quiet_for_device_prefetch(monkeypatc
     assert trim(window * 16) == b""
     speech = b"\x01\x08" * 1600
     assert trim(window * 6 + speech) == window * 15 + speech
+
+
+def test_long_silence_with_clear_attack_keeps_short_preroll_and_complete_audio():
+    trim = buffer.LeadingTrim(16000)
+    assert trim(bytes(320 * 16)) == b""
+    attack = b"\x20\x02" * 1920
+    assert trim(bytes(320 * 4) + attack) == bytes(320 * 4) + attack
+
+
+def test_keep_full_guard_for_low_level_breath_before_attack():
+    trim = buffer.LeadingTrim(16000)
+    breath = b"\x06\0" * 640
+    assert trim(bytes(320 * 12) + breath) == b""
+    attack = b"\x20\x02" * 1920
+    assert trim(bytes(320 * 4) + attack) == breath + bytes(320 * 4) + attack

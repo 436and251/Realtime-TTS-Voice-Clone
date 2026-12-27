@@ -1,5 +1,6 @@
 """Gate the first PCM packets using measured synthesis speed."""
 
+from math import ceil
 from time import monotonic
 
 import numpy as np
@@ -57,6 +58,28 @@ class PlaybackBuffer:
         return (bytes(data[i:i + MAX_PACKET_BYTES]) for i in range(0, len(data), MAX_PACKET_BYTES))
 
 
+def _onset(pcm, window):
+    frames = np.frombuffer(pcm, "<i2").astype(np.float32).reshape(-1, window // 2)
+    amplitude = np.abs(frames)
+    # Protect sustained quiet consonants even when window RMS is low.
+    active = np.flatnonzero((amplitude.max(axis=1) >= 64)
+                            | (np.mean(frames * frames, axis=1) >= 8 ** 2)
+                            | (np.mean(amplitude >= 8, axis=1) >= 0.2))
+    if not len(active):
+        return None
+    # A VAE startup click can precede the voice by an entire silent packet.
+    # Only ignore isolated, low-level impulses shorter than 2 ms.
+    if len(frames) >= 15 and active[0] < 4 and amplitude[:4].max() < 320:
+        peaks = np.flatnonzero(amplitude[:4] >= 8)
+        if peaks[-1] - peaks[0] + 1 < frames.shape[1] / 5:
+            later = active[active >= 4]
+            if not len(later):
+                return None
+            if later[0] - active[0] > 8:
+                active = later
+    return active[0] * window
+
+
 class LeadingTrim:
     """Drop only near-silent leading windows, preserving weak attacks."""
 
@@ -66,23 +89,6 @@ class LeadingTrim:
         self.previous = None
         self.started = False
 
-    def _onset(self, pcm):
-        frames = np.frombuffer(pcm, "<i2").astype(np.float32).reshape(-1, self.window // 2)
-        amplitude = np.abs(frames)
-        # Protect sustained quiet consonants even when window RMS is low.
-        active = np.flatnonzero((amplitude.max(axis=1) >= 64)
-                                | (np.mean(frames * frames, axis=1) >= 8 ** 2)
-                                | (np.mean(amplitude >= 8, axis=1) >= 0.2))
-        if not len(active):
-            return None
-        # A VAE startup click can precede the voice by an entire silent packet.
-        # Only ignore isolated, low-level impulses shorter than 2 ms.
-        if len(frames) >= 15 and active[-1] < 4 and amplitude.max() < 320:
-            peaks = np.flatnonzero(amplitude >= 8)
-            if peaks[-1] - peaks[0] + 1 < frames.shape[1] / 5:
-                return None
-        return active[0] * self.window
-
     def __call__(self, pcm):
         if self.started:
             return pcm
@@ -90,7 +96,7 @@ class LeadingTrim:
         # A partial window could contain a consonant. Keep it unchanged.
         offset = 0
         if not len(pcm) % self.window:
-            offset = self._onset(pcm)
+            offset = _onset(pcm, self.window)
             if offset is None:
                 self.pending = (self.pending + pcm)[-20 * self.window:]
                 self.previous = now
@@ -101,10 +107,18 @@ class LeadingTrim:
         minimum = 14
         if self.previous is not None and now - self.previous > 0.14:
             minimum = min(26, round((now - self.previous) * 100) + 6)
-        keep = max(8 * self.window, minimum * self.window - (len(pcm) - offset))
-        prefix = (self.pending + pcm[:offset])[-keep:]
+        prefix = self.pending + pcm[:offset]
+        guard = 8 * self.window
+        # Save 40 ms only when the discarded part is at the noise floor.
+        if len(prefix) >= guard and len(pcm) - offset >= self.window:
+            quiet = np.frombuffer(prefix[-guard:-guard // 2], "<i2")
+            attack = np.frombuffer(pcm[offset:offset + self.window], "<i2")
+            if (quiet.min() >= -4 and quiet.max() <= 4
+                    and (attack.min() <= -24 or attack.max() >= 24)):
+                guard //= 2
+        keep = max(guard, minimum * self.window - (len(pcm) - offset))
         self.pending = b""
-        return prefix + pcm[offset:]
+        return prefix[-keep:] + pcm[offset:]
 
 
 class ClauseLevel:
@@ -177,15 +191,16 @@ class ClauseJoin:
             return any(pcm)
         return bool(len(self._active(pcm)))
 
-    def _has_reserve(self, extra=0):
+    def _reserve_needed(self):
+        """Bytes needed to reach 240 ms, or None once playback has caught up."""
         if self.start is None or self.lagged:
-            return False
+            return None
         ahead = self.sent / self.bytes_per_second - (monotonic() - self.start)
         if self.sent and ahead <= 0:
             # Once playback has caught up, preserve all remaining padding.
             self.lagged = True
-            return False
-        return ahead + extra / self.bytes_per_second > 0.24
+            return None
+        return max(0, ceil(round((0.24 - ahead) * 100, 6))) * self.window
 
     def tail(self, pcm):
         self.level.observe(pcm)
@@ -201,8 +216,18 @@ class ClauseJoin:
             self.quiet = 0
         keep = min(len(pcm), end + max(0, 22 * self.window - self.quiet))
         self.quiet += len(pcm) - end
-        if not self.voiced or not self._has_reserve(keep) or len(self.held) >= self.bytes_per_second:
+        needed = self._reserve_needed()
+        if not self.voiced or needed is None or len(self.held) >= self.bytes_per_second:
             keep = len(pcm)
+        elif not end and self.held:
+            # A temporary dip in reserve need not flush the entire quiet tail.
+            self.held.extend(pcm)
+            output = bytes(self.held[:needed])
+            del self.held[:needed]
+            self.sent += len(output)
+            return output
+        else:
+            keep = min(len(pcm), max(keep, needed))
         # Restore a pause in full if speech resumes inside the first clause.
         if keep and self.held:
             output = bytes(self.held) + pcm[:keep]
@@ -220,14 +245,19 @@ class ClauseJoin:
         if self.finished:
             return pcm
         self.held.clear()
-        if not self._has_reserve() or len(pcm) % self.window:
+        needed = self._reserve_needed()
+        if needed is None or len(pcm) % self.window:
             self.finished = True
             return bytes(self.onset) + pcm
-        active = self._active(pcm)
-        end = active[0] * self.window if len(active) else len(pcm)
+        end = _onset(pcm, self.window)
+        if end is None:
+            self.onset.extend(pcm)
+            output = bytes(self.onset[:needed])
+            del self.onset[:needed]
+            del self.onset[:-8 * self.window]
+            self.sent += len(output)
+            return output
         self.onset.extend(pcm[:end])
-        del self.onset[:-8 * self.window]
-        if not len(active):
-            return b""
+        keep = max(8 * self.window, needed - (len(pcm) - end))
         self.finished = True
-        return bytes(self.onset) + pcm[end:]
+        return bytes(self.onset[-keep:]) + pcm[end:]
