@@ -115,3 +115,19 @@ def test_same_size_seed_edit_with_equal_timestamp_takes_effect(tmp_path):
     archive(tmp_path, approved={"hello,": 931})
     os.utime(config, (stamp, stamp))
     assert lookup(path, "hello,", "regular", 6, "zh") is None
+
+
+def test_tempo_is_scoped_to_reviewed_seed_pair(tmp_path):
+    path = archive(tmp_path, tempo={"919": .92})
+    voice = {"mode": "reference", "ref_audio_feat": torch.zeros(1)}
+    backend = VoxBackend(Model(), "cpu")
+    link = Continuation(path=path, language="zh")
+    list(backend.generate_linked("hello,", voice, 6, link))
+    assert link.tempo == .92
+    list(backend.generate_linked("second", voice, 6, link))
+    assert link.tempo == .92
+    for speed in (0, 2, True, "slow", None):
+        archive(tmp_path, tempo={"919": speed})
+        link = Continuation(path=path, language="zh")
+        list(backend.generate_linked("hello,", voice, 6, link))
+        assert link.tempo == 1.

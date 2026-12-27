@@ -89,7 +89,7 @@ class LeadingTrim:
         self.previous = None
         self.started = False
 
-    def __call__(self, pcm):
+    def __call__(self, pcm, *, extra_windows=0):
         if self.started:
             return pcm
         now = monotonic()
@@ -108,6 +108,8 @@ class LeadingTrim:
         if self.previous is not None:
             interval = ceil(round((now - self.previous) * 100, 6))
             minimum = min(26, max(14, interval + 6))
+        # Compensate for the tempo filter’s lookahead using existing quiet audio.
+        minimum += extra_windows
         prefix = self.pending + pcm[:offset]
         guard = 8 * self.window
         # Save 40 ms only when the discarded part is at the noise floor.

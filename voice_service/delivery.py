@@ -2,6 +2,7 @@
 import asyncio
 
 from .buffer import LeadingTrim, MAX_PACKET_BYTES
+from .tempo import Tempo
 
 SEND_TIMEOUT = 1.0
 
@@ -10,7 +11,13 @@ async def deliver(ws, engine, request, header, adjust=None, link=None):
     """Release the model as soon as the last packet is queued."""
     packets = asyncio.Queue(maxsize=8)
 
+    async def enqueue(pcm):
+        for offset in range(0, len(pcm), MAX_PACKET_BYTES):
+            async with asyncio.timeout(SEND_TIMEOUT):
+                await packets.put(pcm[offset:offset + MAX_PACKET_BYTES])
+
     async def produce():
+        tempo = None
         trim = LeadingTrim(engine.rate) if (
             header and header.get("index") == 0 and request.strategy == "realtime"
         ) else None
@@ -18,15 +25,18 @@ async def deliver(ws, engine, request, header, adjust=None, link=None):
             if header is not None:
                 packets.put_nowait(header)
             async for pcm in engine.packets(chunks, request.strategy, request.initial_ms):
+                # The worker resolves the reviewed seed when generating the first chunk.
+                if tempo is None and link is not None and link.tempo != 1:
+                    tempo = Tempo(engine.rate, link.tempo, startup_ms=180 if trim else 0)
                 if trim:
-                    pcm = trim(pcm)
+                    pcm = trim(pcm, extra_windows=5 if tempo else 0)
                     if not pcm:
                         continue
                 if adjust:
                     pcm = adjust(pcm)
-                for offset in range(0, len(pcm), MAX_PACKET_BYTES):
-                    async with asyncio.timeout(SEND_TIMEOUT):
-                        await packets.put(pcm[offset:offset + MAX_PACKET_BYTES])
+                await enqueue(tempo.push(pcm) if tempo else pcm)
+            if tempo:
+                await enqueue(tempo.finish())
             if trim and trim.pending and not adjust:
                 await packets.put(trim.pending)
         await packets.put(None)

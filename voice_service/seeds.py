@@ -22,14 +22,17 @@ def _profiles(contents):
         rejected = set(blocked)
         for text, seed in profile["approved"].items():
             if type(seed) is int and 0 <= seed < 2**64 and seed not in rejected:
-                entries[text, *key, language] = seed
+                tempo = profile.get("tempo", {}).get(str(seed), 1.0)
+                if type(tempo) not in (float, int) or not 0.9 <= tempo <= 1.0:
+                    tempo = 1.0
+                entries[text, *key, language] = seed, tempo
                 auto = text, *key, "auto"
                 # Ambiguous hints must not silently select a different language.
-                entries[auto] = None if auto in entries else seed
+                entries[auto] = None if auto in entries else (seed, tempo)
     return entries
 
 
-def lookup(prompt, text, mode, steps, language):
+def _selection(prompt, text, mode, steps, language):
     path = prompt.with_name("seeds.json")
     try:
         # Same-size edits can share a timestamp. Cache parsing by file contents.
@@ -42,10 +45,16 @@ def lookup(prompt, text, mode, steps, language):
         return None
 
 
+def lookup(prompt, text, mode, steps, language):
+    entry = _selection(prompt, text, mode, steps, language)
+    return entry[0] if entry else None
+
+
 @contextmanager
 def seeded(link, voice, text, steps, device):
     """Save only RNG state, never pin a cached GPU prompt during a client pause."""
     first, link.started = not link.started, True
+    current, link.tempo = link.tempo, 1.0
     if link.path is None or not voice or device == "mps":
         yield
         return
@@ -56,13 +65,16 @@ def seeded(link, voice, text, steps, device):
     previous, link.rng = link.rng, None
     if first:
         mode = "ultimate" if voice.get("mode") == "ref_continuation" else "regular"
-        seed = lookup(link.path, text, mode, steps, link.language)
-        if seed is None:
+        entry = _selection(link.path, text, mode, steps, link.language)
+        if entry is None:
             yield
             return
+        seed, link.tempo = entry
     elif previous is None or previous[0]() is not source:
         yield
         return
+    else:
+        link.tempo = current
 
     import torch
 

@@ -33,6 +33,7 @@ class Continuation:
     features: object = None
     path: Path | None = None
     language: str = "auto"
+    tempo: float = 1.0
     rng: tuple | None = None
     started: bool = False
 
