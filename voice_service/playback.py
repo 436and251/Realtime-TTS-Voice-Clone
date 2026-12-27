@@ -2,7 +2,25 @@
 
 import asyncio
 import logging
+import sys
 from collections import deque
+
+
+def open_output(sd, **options):
+    # Avoid MME buffering without redirecting audio to another endpoint.
+    if sys.platform == "win32" and hasattr(sd, "query_hostapis"):
+        try:
+            current = sd.query_devices(kind="output")
+            hosts = sd.query_hostapis()
+            if hosts[current["hostapi"]]["name"] == "MME":
+                for host in hosts:
+                    if host["name"] == "Windows WASAPI":
+                        index = host["default_output_device"]
+                        if index >= 0 and sd.query_devices(index)["name"] == current["name"]:
+                            return sd.RawOutputStream(device=index, latency=0.04, **options)
+        except (sd.PortAudioError, OSError, ValueError):
+            logging.getLogger(__name__).debug("Cannot use shared WASAPI", exc_info=True)
+    return sd.RawOutputStream(latency="low", **options)
 
 
 class Player:
@@ -20,8 +38,8 @@ class Player:
             loop.call_soon_threadsafe(self.finished.set)
 
         self.stop = sd.CallbackStop
-        self.stream = sd.RawOutputStream(
-            samplerate=rate, channels=1, dtype="int16", latency="low",
+        self.stream = open_output(
+            sd, samplerate=rate, channels=1, dtype="int16",
             callback=self._render,
             finished_callback=signal_finished,
         )
@@ -53,7 +71,8 @@ class Player:
             if self.finished.is_set():
                 raise RuntimeError("音频设备意外停止")
             self.blocks.append(data[offset:offset + self.block_bytes])
-            if not self.started:
+            # Some drivers request more than 20 ms synchronously during start().
+            if not self.started and (len(self.blocks) == 100 or offset + self.block_bytes >= len(data)):
                 self.stream.start()
                 self.started = True
 

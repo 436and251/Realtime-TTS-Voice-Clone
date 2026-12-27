@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from .backend import Continuation
 from .buffer import ClauseJoin
 from .notices import language_code
 from .delivery import deliver
@@ -63,7 +64,7 @@ async def receive_text(ws, queue, strategy):
             queue.put_nowait(None)
 
 
-async def deliver_clause(ws, engine, request, event, join):
+async def deliver_clause(ws, engine, request, event, join, link):
     adjust = join.tail if event["index"] == 0 else join.head
     heard = False
 
@@ -73,17 +74,20 @@ async def deliver_clause(ws, engine, request, event, join):
         heard = heard or join.audible(output)
         return output
 
-    await deliver(ws, engine, request, event, checked)
+    await deliver(ws, engine, request, event, checked, link)
     if not heard:
         # The segment header and quiet PCM are already on the wire.
+        link = None
         await deliver(ws, engine, request, None, checked)
         if not heard:
             raise ValueError("连续两次合成未检测到有效音频")
+    return link if event["index"] == 0 else None
 
 
 async def synthesize(ws, engine, queue, options):
     index = 0
     join = ClauseJoin(engine.rate)
+    link = Continuation()
     while (part := await queue.get()) is not None:
         text, early = part
         request = Stream(input=text, **options)
@@ -91,8 +95,9 @@ async def synthesize(ws, engine, queue, options):
         if request.rejected:
             event["gate"] = "rejected"
         if early and index < 2 and not request.rejected:
-            await deliver_clause(ws, engine, request, event, join)
+            link = await deliver_clause(ws, engine, request, event, join, link)
         else:
+            link = None
             await deliver(ws, engine, request, event)
         if request.rejected:
             # Do not speak the rest of a multi-line code block.

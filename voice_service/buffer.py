@@ -57,6 +57,101 @@ class PlaybackBuffer:
         return (bytes(data[i:i + MAX_PACKET_BYTES]) for i in range(0, len(data), MAX_PACKET_BYTES))
 
 
+class LeadingTrim:
+    """Drop only near-silent leading windows, preserving weak attacks."""
+
+    def __init__(self, rate):
+        self.window = 2 * (rate // 100)
+        self.pending = b""
+        self.previous = None
+        self.started = False
+
+    def _onset(self, pcm):
+        frames = np.frombuffer(pcm, "<i2").astype(np.float32).reshape(-1, self.window // 2)
+        amplitude = np.abs(frames)
+        # Protect sustained quiet consonants even when window RMS is low.
+        active = np.flatnonzero((amplitude.max(axis=1) >= 64)
+                                | (np.mean(frames * frames, axis=1) >= 8 ** 2)
+                                | (np.mean(amplitude >= 8, axis=1) >= 0.2))
+        if not len(active):
+            return None
+        # A VAE startup click can precede the voice by an entire silent packet.
+        # Only ignore isolated, low-level impulses shorter than 2 ms.
+        if len(frames) >= 15 and active[-1] < 4 and amplitude.max() < 320:
+            peaks = np.flatnonzero(amplitude >= 8)
+            if peaks[-1] - peaks[0] + 1 < frames.shape[1] / 5:
+                return None
+        return active[0] * self.window
+
+    def __call__(self, pcm):
+        if self.started:
+            return pcm
+        now = monotonic()
+        # A partial window could contain a consonant. Keep it unchanged.
+        offset = 0
+        if not len(pcm) % self.window:
+            offset = self._onset(pcm)
+            if offset is None:
+                self.pending = (self.pending + pcm)[-20 * self.window:]
+                self.previous = now
+                return b""
+        self.started = True
+        # Preserve extra existing padding when slow inference and device
+        # prefetch would consume the first packet before the next one arrives.
+        minimum = 14
+        if self.previous is not None and now - self.previous > 0.14:
+            minimum = min(26, round((now - self.previous) * 100) + 6)
+        keep = max(8 * self.window, minimum * self.window - (len(pcm) - offset))
+        prefix = (self.pending + pcm[:offset])[-keep:]
+        self.pending = b""
+        return prefix + pcm[offset:]
+
+
+class ClauseLevel:
+    """Estimate one gain for a loud restart. Never boost quiet speech."""
+
+    def __init__(self, rate):
+        self.frames = rate // 100
+        self.power = self.count = 0
+        self.restart = []
+        self.gain = None
+        self.fade = 0
+
+    def _speech(self, pcm):
+        samples = np.frombuffer(pcm, "<i2")
+        length = len(samples) // self.frames * self.frames
+        windows = samples[:length].astype(np.float32).reshape(-1, self.frames)
+        energy = np.mean(windows * windows, axis=1)
+        return energy[energy > 180 ** 2]
+
+    def observe(self, pcm):
+        speech = self._speech(pcm)
+        self.power += float(speech.sum())
+        self.count += len(speech)
+
+    def match(self, pcm):
+        if self.count < 10 or self.gain == 1 or not pcm:
+            return pcm
+        if self.gain is None:
+            self.restart.extend(self._speech(pcm)[:10 - len(self.restart)])
+            if len(self.restart) < 10:
+                return pcm
+            ratio = np.sqrt(np.mean(self.restart) / (self.power / self.count))
+            # Allow ordinary emphasis. Above 4 dB attenuate by at most 3 dB.
+            self.gain = max(0.708, 1.33 / ratio) if ratio > 1.585 else 1
+            if self.gain == 1:
+                return pcm
+        samples = np.frombuffer(pcm, "<i2").astype(np.float32)
+        duration = 2 * self.frames
+        n = min(len(samples), duration - self.fade)
+        if n:
+            progress = (self.fade + np.arange(n)) / duration
+            samples[:n] *= 1 + (self.gain - 1) * progress
+            self.fade += n
+        samples[n:] *= self.gain
+        return np.rint(samples).astype("<i2").tobytes()
+
+
 class ClauseJoin:
     """Shorten duplicated quiet padding at one adaptive split, in PCM16 bytes."""
 
@@ -71,6 +166,7 @@ class ClauseJoin:
         self.held = bytearray()
         self.onset = bytearray()
         self.finished = False
+        self.level = ClauseLevel(rate)
 
     def _active(self, pcm):
         samples = np.frombuffer(pcm, "<i2").astype(np.float32).reshape(-1, self.window // 2)
@@ -92,6 +188,7 @@ class ClauseJoin:
         return ahead + extra / self.bytes_per_second > 0.24
 
     def tail(self, pcm):
+        self.level.observe(pcm)
         if self.start is None:
             self.start = monotonic()
         if len(pcm) % self.window:
@@ -117,6 +214,9 @@ class ClauseJoin:
         return output
 
     def head(self, pcm):
+        return self.level.match(self._trim_head(pcm))
+
+    def _trim_head(self, pcm):
         if self.finished:
             return pcm
         self.held.clear()

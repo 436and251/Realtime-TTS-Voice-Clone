@@ -40,7 +40,7 @@ class Engine:
             "cache": self.voices.cached.cache_info()._asdict(),
         }
 
-    def _generate(self, request, streaming, cancelled):
+    def _generate(self, request, streaming, cancelled, link):
         path = self.library.find(request.voice) if request.voice is not None else None
         text = request.spoken_text()
         if cancelled.is_set():
@@ -48,17 +48,20 @@ class Engine:
         voice = self.voices.resolve(path, request.mode, text)
         if cancelled.is_set():
             return
-        yield from self.backend.generate(text, voice, request.steps, streaming)
+        if link is not None and hasattr(self.backend, "generate_linked"):
+            yield from self.backend.generate_linked(text, voice, request.steps, link)
+        else:
+            yield from self.backend.generate(text, voice, request.steps, streaming)
 
     @asynccontextmanager
-    async def job(self, request, streaming):
+    async def job(self, request, streaming, link=None):
         if self.pending >= self.max_jobs:
             raise Busy("合成队列已满，请稍后重试")
         self.pending += 1
         try:
             async with self.lock:
                 cancelled = Event()
-                chunks = self._generate(request, streaming, cancelled)
+                chunks = self._generate(request, streaming, cancelled, link)
                 try:
                     yield chunks
                 finally:

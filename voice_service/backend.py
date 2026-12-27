@@ -2,12 +2,16 @@
 
 from collections.abc import Iterator
 from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
+from weakref import ref
 
 import numpy as np
 
 from .devices import available_devices, select_device
+
+MAX_CONTEXT_PATCHES = 48
 
 
 class InferenceBackend(Protocol):
@@ -18,6 +22,14 @@ class InferenceBackend(Protocol):
 
     def generate(self, text: str, voice: object, steps: int,
                  streaming: bool) -> Iterator[np.ndarray]: ...
+
+
+@dataclass
+class Continuation:
+    """Single-use context for two clauses of the same reply."""
+    text: str = ""
+    source: ref | None = None
+    features: object = None
 
 
 class VoxBackend:
@@ -66,13 +78,53 @@ class VoxBackend:
             options.update(prompt_wav_path=str(path), prompt_text=transcript)
         return self.model.build_prompt_cache(**options)
 
-    def generate(self, text, voice, steps, streaming):
+    def generate_linked(self, text, voice, steps, link):
+        # Do not turn reference-only cloning into continuation. It can carry
+        # accidental accents or singing from one clause to the next.
+        if (not voice or voice.get("mode") != "ref_continuation"
+                or not hasattr(self.model, "merge_prompt_cache")):
+            yield from self.generate(text, voice, steps, True)
+            return
+        source = voice["audio_feat"]
+        if link.source is not None:
+            if link.source() is source:
+                voice = self.model.merge_prompt_cache(
+                    voice, link.text, link.features.to(source)
+                )
+            yield from self.generate(text, voice, steps, True)
+            return
+
+        import torch
+
+        patches = []
+        last_active = 0
+        with closing(self.generate(text, voice, steps, True, patches=patches)) as audio:
+            for samples in audio:
+                # Skip pure trailing padding in the context only, never in playback.
+                if patches and samples.size and np.mean(samples * samples) >= (8 / 32768) ** 2:
+                    last_active = len(patches)
+                yield samples
+        if patches and last_active:
+            # A client may pause indefinitely before sending the second clause.
+            link.features = torch.cat(patches[:last_active], dim=1).squeeze(0).cpu()
+            link.source = ref(source)
+            link.text = text
+
+    def generate(self, text, voice, steps, streaming, *, patches=None):
         options = dict(target_text=text, prompt_cache=voice, inference_timesteps=steps)
         if streaming:
             chunks = self.model.generate_with_prompt_cache_streaming(**options)
             # Closing early also releases the stateful VAE decoder on cancellation.
             with closing(chunks):
-                for audio, _, _ in chunks:
+                for audio, _, history in chunks:
+                    # The sliding window also contains the reference and older patches.
+                    if patches is not None:
+                        if (not isinstance(history, (list, tuple)) or not history
+                                or len(patches) >= MAX_CONTEXT_PATCHES):
+                            patches.clear()
+                            patches = None
+                        else:
+                            patches.append(history[-1])
                     yield audio.float().reshape(-1).numpy()
         else:
             audio, _, _ = self.model.generate_with_prompt_cache(
