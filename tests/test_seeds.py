@@ -102,3 +102,16 @@ def test_failed_generation_restores_state_and_does_not_pin_next_clause(tmp_path)
     backend.model = Model()
     list(backend.generate_linked("hello,", voice, 6, link))
     assert not torch.equal(before, torch.get_rng_state())
+
+
+def test_same_size_seed_edit_with_equal_timestamp_takes_effect(tmp_path):
+    import os
+
+    path = archive(tmp_path)
+    config = path.with_name("seeds.json")
+    stamp = 1700000000
+    os.utime(config, (stamp, stamp))
+    assert lookup(path, "hello,", "regular", 6, "zh") == 919
+    archive(tmp_path, approved={"hello,": 931})
+    os.utime(config, (stamp, stamp))
+    assert lookup(path, "hello,", "regular", 6, "zh") is None

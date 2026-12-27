@@ -7,10 +7,10 @@ from weakref import ref
 
 
 @lru_cache(maxsize=32)
-def _read(path, version):
+def _profiles(contents):
     entries = {}
     seen = set()
-    for profile in json.loads(path.read_text(encoding="utf-8-sig")):
+    for profile in json.loads(contents):
         key = profile["mode"], profile["steps"]
         language = profile["language"]
         if (key, language) in seen or language == "auto":
@@ -32,8 +32,8 @@ def _read(path, version):
 def lookup(prompt, text, mode, steps, language):
     path = prompt.with_name("seeds.json")
     try:
-        stat = path.stat()
-        profiles = _read(path, (stat.st_mtime_ns, stat.st_size, stat.st_ino))
+        # Same-size edits can share a timestamp. Cache parsing by file contents.
+        profiles = _profiles(path.read_bytes())
         return profiles.get((text, mode, steps, language))
     except FileNotFoundError:
         return None

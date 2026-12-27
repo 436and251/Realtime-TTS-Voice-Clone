@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -20,8 +21,7 @@ class Start(Options, Timing):
     @field_validator("language")
     @classmethod
     def validate_language(cls, value):
-        language_code(value)
-        return value
+        return language_code(value)
 
 
 class Delta(BaseModel):
@@ -86,11 +86,16 @@ async def deliver_clause(ws, engine, request, event, join, link):
 
 async def synthesize(ws, engine, queue, options):
     index = 0
-    join = ClauseJoin(engine.rate)
+    join = None
     link = Continuation()
     while (part := await queue.get()) is not None:
         text, early = part
         request = Stream(input=text, **options)
+        if index == 0:
+            chinese = request.language == "zh" or (
+                request.language == "auto" and re.fullmatch(r"[\u3400-\u9fff]+，", text) is not None
+            )
+            join = ClauseJoin(engine.rate, compact=chinese and request.strategy == "realtime")
         event = {"type": "segment", "index": index}
         if request.rejected:
             event["gate"] = "rejected"

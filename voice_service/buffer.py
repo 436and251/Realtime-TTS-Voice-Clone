@@ -170,22 +170,28 @@ class ClauseLevel:
 class ClauseJoin:
     """Shorten duplicated quiet padding at one adaptive split, in PCM16 bytes."""
 
-    def __init__(self, rate):
+    def __init__(self, rate, *, compact=False):
+        self.compact = compact
+        self.join_quiet = 0
         self.window = 2 * (rate // 100)  # 10 ms
         self.bytes_per_second = 2 * rate
-        self.start = None
+        self.start = self.previous = None
         self.lagged = False
         self.sent = 0
         self.quiet = 0
         self.voiced = False
         self.held = bytearray()
         self.onset = bytearray()
-        self.finished = False
+        self.head_done = False
         self.level = ClauseLevel(rate)
 
-    def _active(self, pcm):
+    def _active(self, pcm, *, protect_end=False):
         samples = np.frombuffer(pcm, "<i2").astype(np.float32).reshape(-1, self.window // 2)
-        return np.flatnonzero(np.mean(samples * samples, axis=1) >= 35 ** 2)
+        power = np.mean(samples * samples, axis=1)
+        if protect_end:
+            # Protect weak endings and isolated transients in the cut region.
+            return np.flatnonzero((power >= 8 ** 2) | (np.abs(samples).max(axis=1) >= 150))
+        return np.flatnonzero(power >= 35 ** 2)
 
     def audible(self, pcm):
         if len(pcm) % self.window:
@@ -193,31 +199,40 @@ class ClauseJoin:
         return bool(len(self._active(pcm)))
 
     def _reserve_needed(self):
-        """Bytes needed to reach 240 ms, or None once playback has caught up."""
+        """Keep a packet plus jitter margin while shortening quiet edges."""
         if self.start is None or self.lagged:
             return None
-        ahead = self.sent / self.bytes_per_second - (monotonic() - self.start)
+        now = monotonic()
+        target = 0.24
+        if self.compact and self.previous is not None:
+            target = min(0.24, max(0.18, now - self.previous + 0.06))
+        self.previous = now
+        ahead = self.sent / self.bytes_per_second - (now - self.start)
         if self.sent and ahead <= 0:
             # Once playback has caught up, preserve all remaining padding.
             self.lagged = True
             return None
-        return max(0, ceil(round((0.24 - ahead) * 100, 6))) * self.window
+        return max(0, ceil(round((target - ahead) * 100, 6))) * self.window
 
     def tail(self, pcm):
         self.level.observe(pcm)
         if self.start is None:
             self.start = monotonic()
+        output = self._tail(pcm, 14 if self.compact else 22, self._reserve_needed())
+        self.join_quiet = self.quiet - len(self.held)
+        return output
+
+    def _tail(self, pcm, padding, needed):
         if len(pcm) % self.window:
             end = len(pcm)
         else:
-            active = self._active(pcm)
+            active = self._active(pcm, protect_end=self.compact)
             end = (active[-1] + 1) * self.window if len(active) else 0
         if end:
             self.voiced = True
             self.quiet = 0
-        keep = min(len(pcm), end + max(0, 22 * self.window - self.quiet))
+        keep = min(len(pcm), end + max(0, padding * self.window - self.quiet))
         self.quiet += len(pcm) - end
-        needed = self._reserve_needed()
         if not self.voiced or needed is None or len(self.held) >= self.bytes_per_second:
             keep = len(pcm)
         elif not end and self.held:
@@ -229,7 +244,7 @@ class ClauseJoin:
             return output
         else:
             keep = min(len(pcm), max(keep, needed))
-        # Restore a pause in full if speech resumes inside the first clause.
+        # Restore a pause in full if speech resumes inside a clause.
         if keep and self.held:
             output = bytes(self.held) + pcm[:keep]
             self.held.clear()
@@ -240,25 +255,37 @@ class ClauseJoin:
         return output
 
     def head(self, pcm):
-        return self.level.match(self._trim_head(pcm))
-
-    def _trim_head(self, pcm):
-        if self.finished:
-            return pcm
-        self.held.clear()
+        if self.head_done:
+            audio = self.level.match(pcm)
+            return self._tail(audio, 22, self._reserve_needed()) if self.compact else audio
         needed = self._reserve_needed()
+        audio = self.level.match(self._trim_head(pcm, needed))
+        if not self.compact or not self.head_done or not audio:
+            return audio
+        # Start counting trailing silence again, keeping the playback clock.
+        self.quiet = 0
+        self.voiced = False
+        return self._tail(audio, 22, needed)
+
+    def _trim_head(self, pcm, needed):
+        self.held.clear()
         if needed is None or len(pcm) % self.window:
-            self.finished = True
+            self.head_done = True
             return bytes(self.onset) + pcm
+        guard = 8 * self.window
+        if self.compact:
+            # Padding already released for playback counts toward the same pause.
+            guard = max(4 * self.window, 25 * self.window - self.join_quiet)
         end = _onset(pcm, self.window)
         if end is None:
             self.onset.extend(pcm)
             output = bytes(self.onset[:needed])
             del self.onset[:needed]
-            del self.onset[:-8 * self.window]
+            self.join_quiet += len(output)
+            del self.onset[:-guard]
             self.sent += len(output)
             return output
         self.onset.extend(pcm[:end])
-        keep = max(8 * self.window, needed - (len(pcm) - end))
-        self.finished = True
+        keep = max(guard, needed - (len(pcm) - end))
+        self.head_done = True
         return bytes(self.onset[-keep:]) + pcm[end:]
