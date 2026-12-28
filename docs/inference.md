@@ -18,6 +18,30 @@ python server.py --device cpu --threads 8 --no-cpu-optimizations
 - 预填充特征编码以外的多行 BF16 线性运算临时转为 FP32，结果转回 BF16。单行计算沿用原实现。切换精度可能增加临时内存需求，实际速度取决于处理器和负载。FP32 运算失败时该模型停用转换并用原算子重试。
 - `GET /v1/status` 返回 `cpu_optimizations`（优化已加载）、`cpu_fp32`（部分 FP32 仍生效）、`feature_cache`（深层特征的命中、未命中、当前数量和容量）。原有 `cache` 记录参考模板编码，`--warm-voice` 只预热这一层。首包实测应区分两层缓存和播放缓冲。
 
+## CPU DiT 权重与性能核
+
+`server.py` 和 `generate.py` 共用以下选项，仅在最终设备为 CPU 时生效。已安装旧版依赖的环境需要补充 `python -m pip install "psutil>=5.9"`。
+
+| 选项 | 行为 |
+| --- | --- |
+| 默认 | 加载模型时将 DiT 的 BF16 线性层权重预转换为 FP32，线程仍由系统调度 |
+| `--performance-cores` | 尝试把推理线程和 PyTorch OpenMP 工作线程限制到性能核，每个物理核心开放一个逻辑处理器 |
+| `--no-dit-preconvert` | 保留按需 FP32 转换，节省常驻内存，可与性能核选项组合 |
+| `--no-cpu-optimizations` | 关闭以上优化、部分 FP32 和深层特征缓存，优先于其他选项 |
+
+在本机 i7-14700 上使用 8 个性能核时，可分别执行以下命令启动服务或单独合成。
+
+```powershell
+python server.py --device auto --threads 8 --performance-cores
+python generate.py "你好，欢迎回来。" --device cpu --performance-cores --prompt references/suis/prompt.wav -o demo.wav
+```
+
+当前 VoxCPM2 的 91 个 DiT 线性层预转换后，权重常驻内存约增加 404 MiB。加载时先准备完整 FP32 副本，再替换模型实例中的权重，不修改磁盘文件。若可用内存不足以容纳副本并预留 1 GiB，或准备失败，沿用动态转换。单行计算仍使用原精度。
+
+性能核调度仅适用于 x64 Windows、单处理器组、存在不同效率等级且 PyTorch 加载了兼容 Intel OpenMP 运行库的环境。通过该运行库的内部接口枚举推理线程，升级 PyTorch 后需复测。可用性能核少于实际推理线程数、现有线程限制不兼容或拓扑不可识别时，保留系统调度。不会自动减少线程数，也不更改整个进程的亲和性。退出时恢复原线程范围。若系统本来就在性能核上调度，额外收益可能很小。
+
+查看 `GET /v1/status` 的 `dit_preconverted_layers` 和 `performance_cpus`。前者为预转换层数，0 表示未预转换。后者为选中的逻辑处理器编号，空数组表示未应用性能核限制。CUDA 和 MPS 分别显示 0 和空数组。
+
 ## CUDA 图
 
 常驻 CUDA 服务默认在启动时合并语音编解码器的固定权重归一化计算，预热 6 步流式推理并捕获固定形状的 CUDA 图。当步数为 6、CFG 为 2 且启用 CFG-Zero* 时，额外尝试捕获完整的欧拉求解过程，每次仍独立采样噪声。文本预填充和有状态音频解码仍由原模型执行。形状不匹配时走原计算。核心图捕获失败或预热输出不一致时放弃整组图，额外求解图失败时沿用核心图。用 `GET /v1/status` 的 `cuda_graphs` 确认是否启用。显存紧张或需要对照测试时传 `--no-cuda-graphs` 关闭上述启动优化。单次生成、CPU 和 MPS 不启用这些优化。

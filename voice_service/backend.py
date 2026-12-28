@@ -39,19 +39,32 @@ class Continuation:
 
 
 class VoxBackend:
-    def __init__(self, model, device, *, cpu_optimizations=True):
+    def __init__(self, model, device, *, cpu_optimizations=True,
+                 dit_preconvert=True, performance_cores=False):
         self.model = model
         self.device = device
         self.rate = model.sample_rate
         self.cuda_graphs = False
         self.cpu_optimizer = None
+        self.affinity = None
         if device == "cpu" and cpu_optimizations:
             from .cpu_inference import install
 
-            self.cpu_optimizer = install(model)
+            self.cpu_optimizer = install(model, dit_preconvert=dit_preconvert)
+            if performance_cores:
+                import torch
+                from .cpu_affinity import activate
+
+                self.affinity = activate(torch.get_num_threads())
+
+    def close(self):
+        if self.affinity is not None:
+            self.affinity.close()
+            self.affinity = None
 
     @classmethod
-    def load(cls, requested="auto", threads=8, cpu_optimizations=True):
+    def load(cls, requested="auto", threads=8, cpu_optimizations=True, *,
+             dit_preconvert=True, performance_cores=False):
         import torch
         from voxcpm import VoxCPM
 
@@ -67,11 +80,12 @@ class VoxBackend:
         model = VoxCPM.from_pretrained(
             str(folder), device=device, optimize=False, load_denoiser=False
         )
-        return cls(model.tts_model, device, cpu_optimizations=cpu_optimizations)
+        return cls(model.tts_model, device, cpu_optimizations=cpu_optimizations,
+                   dit_preconvert=dit_preconvert, performance_cores=performance_cores)
 
     @classmethod
-    def resident(cls, requested, threads, cuda_graphs=True, cpu_optimizations=True):
-        backend = cls.load(requested, threads, cpu_optimizations)
+    def resident(cls, requested, threads, cuda_graphs=True, cpu_optimizations=True, **cpu_options):
+        backend = cls.load(requested, threads, cpu_optimizations, **cpu_options)
         if cuda_graphs and backend.device.startswith("cuda:"):
             import torch
             from .cuda_graphs import accelerate, fold_weights

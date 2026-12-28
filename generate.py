@@ -5,6 +5,7 @@ from pathlib import Path
 from time import perf_counter
 
 from voice_service.backend import VoxBackend
+from voice_service.devices import add_cpu_options
 from voice_service.gate import SpeechGate
 from voice_service.voices import resolve_transcript
 
@@ -18,8 +19,7 @@ def parse_args(argv=None):
     parser.add_argument("--prompt", type=Path, help="参考 WAV，极致克隆需要同名 UTF-8 文本 .txt")
     parser.add_argument("--device", default="auto", help="auto、cpu、cuda、cuda:N 或 mps")
     parser.add_argument("--language", default="auto", help="非自然语言输入的提示语种，例如 zh、ja、en")
-    parser.add_argument("--no-cpu-optimizations", dest="cpu_optimizations", action="store_false",
-                        help="关闭 CPU 特征缓存和部分 FP32 计算")
+    add_cpu_options(parser)
     args = parser.parse_args(argv)
     if not args.text.strip() or args.steps < 1:
         parser.error("请输入非空文本和正整数步数")
@@ -43,8 +43,11 @@ def main():
     import soundfile as sf
 
     args = parse_args()
+    backend = None
     try:
-        backend = VoxBackend.load(args.device, cpu_optimizations=args.cpu_optimizations)
+        backend = VoxBackend.load(args.device, cpu_optimizations=args.cpu_optimizations,
+                                  dit_preconvert=args.dit_preconvert,
+                                  performance_cores=args.performance_cores)
         print(f"推理设备 {backend.device}")
         start = perf_counter()
         voice = None
@@ -57,6 +60,9 @@ def main():
         sf.write(args.output, samples, backend.rate, format="WAV")
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
+    finally:
+        if backend is not None:
+            backend.close()
     print(f"已保存 {args.output.resolve()}，时长 {len(samples)/backend.rate:.2f} 秒，"
           f"采样率 {backend.rate} Hz，合成耗时 {perf_counter()-start:.1f} 秒")
 

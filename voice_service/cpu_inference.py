@@ -21,6 +21,7 @@ class CPUOptimizer:
         self.cache = OrderedDict()
         self.hits = self.misses = 0
         self.promote = True
+        self.dit_layers = 0
 
     def info(self):
         return dict(hits=self.hits, misses=self.misses,
@@ -30,17 +31,16 @@ class CPUOptimizer:
         # Preserve single-row decoding and the original reference embedding.
         if (self.prefilling or not self.promote or input.dtype != torch.bfloat16
                 or input.device.type != "cpu" or input.numel() <= input.size(-1)):
-            return original(input)
+            return native_linear(layer, original, input)
         try:
             bias = layer.bias.float() if layer.bias is not None else None
             return F.linear(input.float(), layer.weight.float(), bias).bfloat16()
         except RuntimeError:
-            # Do not retain a second copy of all model weights on low-memory PCs.
             self.promote = False
             logging.getLogger(__name__).warning(
                 "CPU FP32 linear unavailable, reverting to native linear", exc_info=True
             )
-            return original(input)
+        return native_linear(layer, original, input)
 
     def encode(self, features):
         self.prefilling = True
@@ -74,7 +74,40 @@ class CPUOptimizer:
         return compact
 
 
-def install(model):
+def native_linear(layer, original, x):
+    # Preconverted values started as BF16. Narrowing them back is exact.
+    if x.dtype == torch.bfloat16 and layer.weight.dtype == torch.float32:
+        bias = layer.bias.bfloat16() if layer.bias is not None else None
+        return F.linear(x, layer.weight.bfloat16(), bias)
+    return original(x)
+
+
+def preconvert_dit(model, layers):
+    """Stage all replacements before updating the frozen, model-local weights."""
+    decoder = getattr(model, "feat_decoder", None)
+    if not isinstance(decoder, nn.Module):
+        return 0
+    targets = set(decoder.modules()).intersection(layers)
+    if not targets:
+        return 0
+    params = {p for layer in targets for p in layer.parameters(recurse=False)}
+    try:
+        import psutil
+
+        # Peak allocation includes the whole FP32 copy while BF16 is still live.
+        if psutil.virtual_memory().available < sum(p.numel() * 4 for p in params) + 2**30:
+            logging.getLogger(__name__).warning("Low memory, keeping dynamic DiT conversion")
+            return 0
+        replacements = [(p, p.detach().float()) for p in params]
+    except (ImportError, OSError, RuntimeError, MemoryError):
+        logging.getLogger(__name__).warning("Keeping dynamic DiT conversion", exc_info=True)
+        return 0
+    for param, value in replacements:
+        param.data = value
+    return len(targets)
+
+
+def install(model, *, dit_preconvert=True):
     """Leave unknown models and the compiled encoder hook alone."""
     if (not isinstance(model, nn.Module) or model.training
             or not isinstance(getattr(model, "feat_encoder", None), nn.Module)
@@ -87,6 +120,8 @@ def install(model):
         return None
 
     optimizer = CPUOptimizer(model.feat_encoder)
+    if dit_preconvert:
+        optimizer.dit_layers = preconvert_dit(model, layers)
     for layer in layers:
         layer.forward = partial(optimizer.linear, layer, layer.forward)
     # VoxCPM2 uses this hook only for full prompt encoding, not generated patches.

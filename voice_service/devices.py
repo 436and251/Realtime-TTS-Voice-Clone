@@ -1,6 +1,15 @@
 """Detect usable PyTorch devices without initializing a model."""
 
 
+def add_cpu_options(parser):
+    parser.add_argument("--no-cpu-optimizations", dest="cpu_optimizations", action="store_false",
+                        help="关闭全部 CPU 优化，包括性能核调度")
+    parser.add_argument("--no-dit-preconvert", dest="dit_preconvert", action="store_false",
+                        help="关闭 CPU DiT 权重预转换，保留动态 FP32 计算")
+    parser.add_argument("--performance-cores", action="store_true",
+                        help="仅在支持的 Windows 混合架构 CPU 上限制推理线程到性能核")
+
+
 def available_devices(torch=None):
     if torch is None:
         import torch

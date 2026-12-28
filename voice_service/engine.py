@@ -2,7 +2,7 @@
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from threading import Event
 from time import perf_counter
 
@@ -31,12 +31,15 @@ class Engine:
 
     def status(self):
         optimizer = getattr(self.backend, "cpu_optimizer", None)
+        affinity = getattr(self.backend, "affinity", None)
         return {
             "device": self.backend.device,
             "backend": type(self.backend).__name__,
             "cuda_graphs": getattr(self.backend, "cuda_graphs", False),
             "cpu_optimizations": optimizer is not None,
             "cpu_fp32": bool(optimizer and optimizer.promote),
+            "dit_preconverted_layers": optimizer.dit_layers if optimizer else 0,
+            "performance_cpus": affinity.cpus if affinity else [],
             "feature_cache": optimizer.info() if optimizer else None,
             "sample_rate": self.rate,
             "pending": self.pending,
@@ -98,12 +101,23 @@ class Engine:
 @asynccontextmanager
 async def running_engine(factory, root, cache_size, max_jobs, warm_voice=None):
     worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tts")
+    resources = ExitStack()
+
+    def initialize():
+        # Startup can be cancelled while the worker is still loading the model.
+        backend = factory()
+        if hasattr(backend, "close"):
+            resources.callback(backend.close)
+        return backend
+
     try:
-        backend = await asyncio.get_running_loop().run_in_executor(worker, factory)
+        backend = await asyncio.get_running_loop().run_in_executor(worker, initialize)
         engine = Engine(backend, root, worker, cache_size, max_jobs)
         if warm_voice is not None:
             path = engine.library.find(warm_voice)
             await asyncio.get_running_loop().run_in_executor(worker, engine.voices.warm, path)
         yield engine
     finally:
+        cleanup = worker.submit(resources.close)
         await asyncio.to_thread(worker.shutdown)
+        cleanup.result()

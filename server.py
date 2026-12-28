@@ -6,6 +6,7 @@ from pathlib import Path
 
 from voice_service.api import create_app
 from voice_service.backend import VoxBackend
+from voice_service.devices import add_cpu_options
 
 
 def positive(value):
@@ -25,8 +26,7 @@ def parse_args(argv=None):
     parser.add_argument("--port", type=positive, default=9880)
     parser.add_argument("--no-cuda-graphs", dest="cuda_graphs", action="store_false",
                         help="禁用 CUDA 图预热和重放")
-    parser.add_argument("--no-cpu-optimizations", dest="cpu_optimizations", action="store_false",
-                        help="关闭 CPU 特征缓存和部分 FP32 计算")
+    add_cpu_options(parser)
     args = parser.parse_args(argv)
     if args.port > 65535:
         parser.error("端口不能超过 65535")
@@ -38,7 +38,8 @@ def main():
 
     args = parse_args()
     factory = partial(VoxBackend.resident, args.device, args.threads,
-                      cuda_graphs=args.cuda_graphs, cpu_optimizations=args.cpu_optimizations)
+                      cuda_graphs=args.cuda_graphs, cpu_optimizations=args.cpu_optimizations,
+                      dit_preconvert=args.dit_preconvert, performance_cores=args.performance_cores)
     app = create_app(factory, Path(__file__).resolve().parent / "references",
                      cache_size=args.cache_size, max_jobs=args.max_jobs, warm_voice=args.warm_voice)
     uvicorn.run(app, host="127.0.0.1", port=args.port, ws_max_size=131072)

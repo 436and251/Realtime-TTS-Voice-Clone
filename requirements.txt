@@ -8,6 +8,7 @@ soundfile==0.14.0
 lingua-language-detector==2.2.0
 modelscope
 numpy
+psutil>=5.9
 
 # Local HTTP and WebSocket service
 fastapi>=0.115

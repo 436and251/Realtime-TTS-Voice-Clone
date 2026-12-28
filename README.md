@@ -48,7 +48,7 @@ python -X utf8 -u server.py --device auto --port 9880 --threads 8 --cache-size 1
 
 等待 `Application startup complete`。服务仅监听 127.0.0.1，按 Ctrl+C 关闭。查看 [交互文档](http://127.0.0.1:9880/docs)。同一模型串行生成，等待请求按到达顺序调度。线程参数是 CPU 推理线程上限。队列上限包含运行中的请求，超出时 HTTP 返回 429。
 
-CPU 默认启用深层特征缓存和部分 FP32，可能改变语气和停顿。`server.py` 和 `generate.py` 均可加 `--no-cpu-optimizations` 恢复原始计算。CUDA 常驻服务仍默认启用 CUDA 图，可用 `--no-cuda-graphs` 关闭。详见[推理优化与状态检查](docs/inference.md)。
+CPU 默认启用深层特征缓存、部分 FP32 和 DiT 权重预转换。Windows 混合架构 CPU 可加 `--performance-cores` 让推理线程优先使用独立性能核。`server.py` 和 `generate.py` 均可用 `--no-dit-preconvert` 仅关闭预转换，或用 `--no-cpu-optimizations` 关闭全部 CPU 优化。CUDA 常驻服务仍默认启用 CUDA 图，可用 `--no-cuda-graphs` 关闭。详见[推理优化与状态检查](docs/inference.md)。
 
 可选 `python server.py --device cuda:0 --warm-voice suis` 将常用声音的首次编码移到启动阶段。请替换为已有声音目录名。先缓存普通模式，有有效转写且缓存容量至少为 2 时再缓存极致模式。指定的模板不存在会导致启动失败。不指定时仍按需编码。
 
