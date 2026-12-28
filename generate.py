@@ -18,6 +18,8 @@ def parse_args(argv=None):
     parser.add_argument("--prompt", type=Path, help="参考 WAV，极致克隆需要同名 UTF-8 文本 .txt")
     parser.add_argument("--device", default="auto", help="auto、cpu、cuda、cuda:N 或 mps")
     parser.add_argument("--language", default="auto", help="非自然语言输入的提示语种，例如 zh、ja、en")
+    parser.add_argument("--no-cpu-optimizations", dest="cpu_optimizations", action="store_false",
+                        help="关闭 CPU 特征缓存和部分 FP32 计算")
     args = parser.parse_args(argv)
     if not args.text.strip() or args.steps < 1:
         parser.error("请输入非空文本和正整数步数")
@@ -42,7 +44,7 @@ def main():
 
     args = parse_args()
     try:
-        backend = VoxBackend.load(args.device)
+        backend = VoxBackend.load(args.device, cpu_optimizations=args.cpu_optimizations)
         print(f"推理设备 {backend.device}")
         start = perf_counter()
         voice = None

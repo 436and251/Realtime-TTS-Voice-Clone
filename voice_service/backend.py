@@ -39,14 +39,19 @@ class Continuation:
 
 
 class VoxBackend:
-    def __init__(self, model, device):
+    def __init__(self, model, device, *, cpu_optimizations=True):
         self.model = model
         self.device = device
         self.rate = model.sample_rate
         self.cuda_graphs = False
+        self.cpu_optimizer = None
+        if device == "cpu" and cpu_optimizations:
+            from .cpu_inference import install
+
+            self.cpu_optimizer = install(model)
 
     @classmethod
-    def load(cls, requested="auto", threads=8):
+    def load(cls, requested="auto", threads=8, cpu_optimizations=True):
         import torch
         from voxcpm import VoxCPM
 
@@ -62,11 +67,11 @@ class VoxBackend:
         model = VoxCPM.from_pretrained(
             str(folder), device=device, optimize=False, load_denoiser=False
         )
-        return cls(model.tts_model, device)
+        return cls(model.tts_model, device, cpu_optimizations=cpu_optimizations)
 
     @classmethod
-    def resident(cls, requested, threads, cuda_graphs=True):
-        backend = cls.load(requested, threads)
+    def resident(cls, requested, threads, cuda_graphs=True, cpu_optimizations=True):
+        backend = cls.load(requested, threads, cpu_optimizations)
         if cuda_graphs and backend.device.startswith("cuda:"):
             import torch
             from .cuda_graphs import accelerate, fold_weights

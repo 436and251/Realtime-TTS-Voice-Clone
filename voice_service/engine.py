@@ -30,10 +30,14 @@ class Engine:
         return self.backend.rate
 
     def status(self):
+        optimizer = getattr(self.backend, "cpu_optimizer", None)
         return {
             "device": self.backend.device,
             "backend": type(self.backend).__name__,
             "cuda_graphs": getattr(self.backend, "cuda_graphs", False),
+            "cpu_optimizations": optimizer is not None,
+            "cpu_fp32": bool(optimizer and optimizer.promote),
+            "feature_cache": optimizer.info() if optimizer else None,
             "sample_rate": self.rate,
             "pending": self.pending,
             "max_jobs": self.max_jobs,
