@@ -72,13 +72,23 @@ def test_cancel_while_generating_and_reject_overload(service):
 
 
 def test_disconnect_releases_decoder(service):
+    from time import monotonic
+
     client, backend = service
     with client.websocket_connect("ws://127.0.0.1/v1/speech") as socket:
         socket.send_json({"input": "wait", "strategy": "realtime"})
         socket.receive_json()
         socket.receive_bytes()
-    backend.resume.set()
-    assert backend.closed.wait(2)
+        # Exiting TestClient also cancels its ASGI task. Verify the disconnect
+        # itself releases the slot before allowing the native call to return.
+        socket.close()
+        try:
+            deadline = monotonic() + 2
+            while client.get("/v1/status").json()["pending"]:
+                assert monotonic() < deadline, "Disconnected job still owns the slot"
+        finally:
+            backend.resume.set()
+        assert backend.closed.wait(2)
 
 
 def test_reject_browser_origin(service):
