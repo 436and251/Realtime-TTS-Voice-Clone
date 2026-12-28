@@ -2,6 +2,24 @@
 
 [返回使用指南](../README.md)
 
+## 参考音频降噪
+
+`extract.py` 先分离、转写和选择短句，再对选出的 16 kHz 单声道音频做一次 D 版组合降噪。先用四阶 70 Hz 高通滤波去掉直流偏移和低频干扰，再按低音量区间估计噪声频谱，平滑衰减接近噪声的成分。保留采样点数，不对生成语音做后处理。已有环境请补装 `python -m pip install "scipy>=1.11"`。
+
+- 默认自动选取至少 120 毫秒的低音量区间。没有可靠停顿时只做高通，避免把连续发音当成噪声。
+- `--skip-separation` 跳过 Demucs，仍然会处理参考短句。新素材可加 `--skip-denoise` 保留选段原音。降噪可能改变克隆的语气和发音，请对照试听开头、数字和尾音。
+- `--from-template` 直接读取已有模板目录里的 `prompt.wav`，另存到新的说话人目录。原样复制已有的 `prompt.txt` 和 `vocals.flac`，不重新转写，不沿用旧种子表。请始终从未降噪的模板开始，避免重复处理。
+
+下面的手动区间只用于复现本机原始 5.15 秒 `suis` 模板的 D 版。其他录音请省略全部 `--noise-window`，或按新录音的低音量片段重新选择。起止秒数相对 `prompt.wav` 开头，按时间排列，不重叠。
+
+```powershell
+python -X utf8 extract.py references/suis --speaker suis_d --from-template `
+  --noise-window 0.032 0.090 --noise-window 0.720 0.930 `
+  --noise-window 2.615 2.680 --noise-window 3.050 3.200
+```
+
+若 `suis_d` 已存在，直接使用 `python desktop.py --voice suis_d --language zh` 连接本地服务。单次合成传入 `--prompt references/suis_d/prompt.wav`。模板只存放在本机。
+
 ## CPU 特征缓存与部分 FP32
 
 服务和单次生成在实际设备为 CPU 时默认启用。自动选择 CUDA 或 MPS 时跳过。以下命令在项目根目录运行，第二条用于对照原始 CPU 路径。

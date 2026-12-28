@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 import soundfile as sf
 
 from .config import SegmentConfig
+from .denoise import denoise_prompt
 from .models import ClipSpec
 from .segmenter import build_clips, pause_clips
 from .separator import separate_vocals
@@ -47,9 +48,30 @@ def convert(source, output, rate, channels, start=0, end=None):
     subprocess.run(cmd, check=True)
 
 
+def denoise_template(source: Path, destination: Path, windows=None):
+    """Publish a clean copy without reselecting, transcribing or editing the source."""
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError(f"{destination} 已存在，请使用新的 --speaker 名称")
+    prompt = source / "prompt.wav"
+    if not prompt.is_file():
+        raise ValueError("模板目录缺少 prompt.wav")
+    samples, rate = sf.read(prompt)
+    clean = denoise_prompt(samples, rate, windows)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=destination.parent, prefix=".extract-") as tmp:
+        result = Path(tmp) / "result"
+        result.mkdir()
+        sf.write(result / "prompt.wav", clean, rate, subtype="PCM_16")
+        for name in ("prompt.txt", "vocals.flac"):
+            if (source / name).is_file():
+                shutil.copyfile(source / name, result / name)
+        result.rename(destination)
+
+
 def extract_reference(source: str, destination: Path, *, language="auto", start=0,
                       end=None, skip_separation=False, asr_model="small",
-                      min_confidence=0.5, separator_device="cpu", asr_device="cpu") -> ClipSpec:
+                      min_confidence=0.5, separator_device="cpu", asr_device="cpu",
+                      skip_denoise=False) -> ClipSpec:
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(f"{destination} 已存在，请使用新的 --speaker 名称")
     if not shutil.which("ffmpeg"):
@@ -88,6 +110,8 @@ def extract_reference(source: str, destination: Path, *, language="auto", start=
         samples = audio[round(clip.start * rate):round(clip.end * rate)]
         if not samples.any():
             raise ValueError("选中的片段为静音，请重新选择时间范围")
+        if not skip_denoise:
+            samples = denoise_prompt(samples, rate)
         sf.write(result / "prompt.wav", samples, rate, subtype="PCM_16")
         (result / "prompt.txt").write_text(clip.text + "\n", encoding="utf-8")
         result.rename(destination)

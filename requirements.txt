@@ -19,6 +19,7 @@ sounddevice>=0.5,<1
 av>=14,<20
 
 # Reference extraction (extract.py)
+scipy>=1.11
 requests>=2.31
 yt-dlp
 demucs==4.1.0

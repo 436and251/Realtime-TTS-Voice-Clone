@@ -1,6 +1,6 @@
 # Voice Maker · VoxCPM2 语音生成
 
-`server.py` 提供常驻的本地语音服务，`generate.py` 单次合成 WAV，`extract.py` 从音视频制作声音模板。TTS 默认依次探测 CUDA、Apple MPS、CPU，关闭模型编译和降噪。
+`server.py` 提供常驻的本地语音服务，`generate.py` 单次合成 WAV，`extract.py` 从音视频制作声音模板并默认对参考短句组合降噪。TTS 默认依次探测 CUDA、Apple MPS、CPU，关闭模型编译，合成时不重复降噪。
 
 ## 选择模式
 
@@ -205,6 +205,8 @@ ffmpeg -version
 ```
 
 ## 提取新模板
+
+默认在选段后对 `prompt.wav` 应用 D 版组合降噪，`--skip-denoise` 可关闭。已有模板可用 `python extract.py references/suis --from-template --speaker suis_clean` 另存副本。自动检测和复现原 D 版所用的手选区间见[参考音频降噪](docs/inference.md#参考音频降噪)。
 
 使用有权处理的单人说话素材。下面的命令选取原电台第 25–44 秒，创建新模板 `references/suis_demo/`，不会覆盖已有的 `references/suis/`。
 
