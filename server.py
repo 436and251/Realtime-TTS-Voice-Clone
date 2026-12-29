@@ -2,7 +2,10 @@
 
 import argparse
 from functools import partial
+import os
 from pathlib import Path
+import sys
+import tempfile
 
 from voice_service.api import create_app
 from voice_service.backend import VoxBackend
@@ -38,6 +41,10 @@ def parse_args(argv=None):
 
 def main():
     args = parse_args()
+    # librosa imports Numba on the first prompt. On Windows its write probe
+    # can retry for minutes inside a read-only virtual environment.
+    if sys.platform == "win32" and not os.environ.get("NUMBA_CACHE_DIR"):
+        os.environ["NUMBA_CACHE_DIR"] = str(Path(tempfile.gettempdir()) / "voice-maker-numba")
     factory = partial(VoxBackend.resident, args.device, args.threads,
                       cuda_graphs=args.cuda_graphs, cpu_optimizations=args.cpu_optimizations,
                       dit_preconvert=args.dit_preconvert, performance_cores=args.performance_cores)

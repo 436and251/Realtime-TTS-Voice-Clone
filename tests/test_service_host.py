@@ -97,3 +97,31 @@ def test_shutdown_timeout_cleans_up_venv_interpreter(monkeypatch):
 def test_invalid_configuration(options):
     with pytest.raises(ValueError):
         lifecycle.LocalService(**options)
+
+
+@pytest.mark.parametrize("platform,custom", [("win32", None), ("win32", "my-cache"), ("linux", None)])
+@pytest.mark.parametrize("managed", [False, True])
+def test_server_sets_windows_numba_cache_before_model_loading(monkeypatch, tmp_path, platform, custom, managed):
+    import os
+    import sys
+    import tempfile
+    import server
+
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(sys, "argv", ["server.py"] + (["--managed"] if managed else []))
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.delenv("NUMBA_CACHE_DIR", raising=False)
+    if custom:
+        monkeypatch.setenv("NUMBA_CACHE_DIR", custom)
+    expected = custom
+    if platform == "win32" and not custom:
+        expected = str(tmp_path / "voice-maker-numba")
+
+    def create(factory, root, **options):
+        assert os.environ.get("NUMBA_CACHE_DIR") == expected
+        return "app"
+
+    monkeypatch.setattr(server, "create_app", create)
+    monkeypatch.setattr(server, "serve", Mock())
+    server.main()
+    server.serve.assert_called_once_with("app", 9880, managed)

@@ -17,6 +17,8 @@ python chat.py "简单介绍一下自己" --model your-model --auto-start --devi
 - `--startup-timeout` 默认 180 秒，慢速磁盘或首次加载时可调大。超时后还需等待进程回收。
 - 如需指定 CPU 线程、性能核、CUDA 图或缓存容量，先用原有 `server.py` 参数启动，再让客户端复用。
 
+Windows 服务默认将 Numba 编译缓存放在当前用户临时目录下的 `voice-maker-numba`，避免首次读取模板时反复尝试写入虚拟环境。已设置的非空 `NUMBA_CACHE_DIR` 优先。若仍在模型加载后等待超时，请确认该目录可写，或在当前 PowerShell 中运行 `$env:NUMBA_CACHE_DIR = Join-Path $env:TEMP 'voice-maker-numba'` 后重试。模板名末尾不要加反斜杠。
+
 ## 在桌面助手中集成
 
 ```python
