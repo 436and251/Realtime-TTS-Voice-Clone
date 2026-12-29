@@ -15,7 +15,8 @@ from voice_service.exchange import Exchange, cancel_once
 from voice_service.playback import Player
 from voice_service.playback_metrics import PlaybackMetrics
 from voice_service.session import FLUSH
-from voice_service.lifecycle import add_service_options, service_context
+from voice_service.config_cli import client_args, dialogue_options
+from voice_service.lifecycle import service_context
 
 
 async def send_text(ws, deltas, trace, *, close_on_cancel=True):
@@ -232,22 +233,17 @@ def report(task):
 
 async def console():
     parser = argparse.ArgumentParser(description="桌面语音助手播放测试")
-    parser.add_argument("--metrics", action="store_true", help="向标准错误输出每轮性能 JSON")
-    parser.add_argument("--voice")
-    parser.add_argument("--language", default="auto")
-    parser.add_argument("--port", type=int, default=9880)
     parser.add_argument("--stdin", action="store_true", help="从 UTF-8 管道接收一轮增量文本")
-    parser.add_argument("--strategy", default="auto",
-                        choices=["auto", "buffered", "complete", "realtime"])
-    add_service_options(parser)
-    args = parser.parse_args()
+    args = client_args(parser)
+    if args is None:
+        return
     async with service_context(args):
         await run_console(args)
 
 
 async def run_console(args):
     speaker = Speaker(args.port)
-    options = dict(voice=args.voice, language=args.language, strategy=args.strategy)
+    options = dialogue_options(args)
     if args.metrics:
         options["on_metrics"] = lambda data: print(json.dumps(data, ensure_ascii=False), file=sys.stderr)
     if args.stdin:

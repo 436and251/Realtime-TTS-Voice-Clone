@@ -1,5 +1,6 @@
 """Opt-in local service leases. No model imports or per-utterance health polling."""
 
+import argparse
 import asyncio
 from contextlib import nullcontext
 from enum import StrEnum
@@ -15,7 +16,7 @@ from .host import PORT_BUSY, port_free
 
 
 def add_service_options(parser):
-    parser.add_argument("--auto-start", action="store_true", help="自动启动或复用本地语音服务")
+    parser.add_argument("--auto-start", action=argparse.BooleanOptionalAction, default=False, help="自动启动或复用本地语音服务")
     parser.add_argument("--device", default="auto", help="托管设备 auto、cpu、cuda、cuda:N 或 mps")
     parser.add_argument("--warm-voice", help="新启动服务时预热的模板")
     parser.add_argument("--startup-timeout", type=float, default=180, help="等待服务就绪的秒数")

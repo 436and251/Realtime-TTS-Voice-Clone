@@ -4,3 +4,4 @@ demo.wav
 .pytest_cache/
 references/
 outputs/
+*.local.json

@@ -6,6 +6,7 @@ from pathlib import Path
 
 from voice_service.api import create_app
 from voice_service.backend import VoxBackend
+from voice_service.config_cli import parse_config
 from voice_service.devices import add_cpu_options
 from voice_service.host import serve
 
@@ -29,7 +30,7 @@ def parse_args(argv=None):
                         help="禁用 CUDA 图预热和重放")
     add_cpu_options(parser)
     parser.add_argument("--managed", action="store_true", help=argparse.SUPPRESS)
-    args = parser.parse_args(argv)
+    args = parse_config(parser, argv, server=True)
     if args.port > 65535:
         parser.error("端口不能超过 65535")
     return args

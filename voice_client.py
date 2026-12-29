@@ -4,14 +4,27 @@ import asyncio
 from collections.abc import AsyncIterable
 
 from desktop import Speaker
+from voice_service.config import VoiceConfig
 from voice_service.lifecycle import LocalService, ServiceState
 from voice_service.session import VoiceSession, VoiceState
 
-__all__ = ["LocalService", "ServiceState", "VoiceClient", "VoiceSession", "VoiceState"]
+__all__ = ["LocalService", "ServiceState", "VoiceClient", "VoiceConfig", "VoiceSession", "VoiceState"]
 
 
 class VoiceClient:
     """Use one client per playback channel and asyncio event loop."""
+
+    @classmethod
+    def from_config(cls, config, **overrides):
+        """Snapshot a JSON file or VoiceConfig. Explicit SDK options take priority."""
+        if not isinstance(config, VoiceConfig):
+            config = VoiceConfig.load(config)
+        settings = config.model_dump()
+        for key in settings:
+            if key in overrides:
+                settings[key] = overrides.pop(key)
+        validated = VoiceConfig(**settings)
+        return cls(**validated.model_dump(), **overrides)
 
     def __init__(self, port=9880, *, queue_size=64, on_state=None, auto_start=False,
                  device="auto", warm_voice=None, startup_timeout=180, **defaults):
