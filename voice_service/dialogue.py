@@ -5,6 +5,8 @@ import json
 import re
 from typing import Literal
 
+from starlette.websockets import WebSocketState
+
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .backend import Continuation
@@ -143,7 +145,8 @@ async def handle_dialogue(ws, engine):
         writer.cancel()
         await asyncio.gather(reader, writer, return_exceptions=True)
     result = writer.result() if reader.cancelled() else reader.result()
-    if result:
+    # A failed PCM send can close the socket in the same tick as a cancel.
+    if result and ws.application_state == WebSocketState.CONNECTED:
         event = {"type": result}
         if metrics:
             event["metrics"] = metrics.report()

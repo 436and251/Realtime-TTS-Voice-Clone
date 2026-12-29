@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import traceback
 from collections import deque
 from enum import StrEnum
 from uuid import uuid4
@@ -70,14 +71,23 @@ class VoiceSession:
     def _done(self, task):
         self._seal(discard=True)
         if task.cancelled():
+            # Consume the task's saved cancellation traceback. Future awaits
+            # still raise CancelledError without retaining the closed socket.
+            try:
+                task.exception()
+            except asyncio.CancelledError:
+                pass
             self._stop_input("interrupted")
             self._change(VoiceState.INTERRUPTED)
         elif task.exception() is not None:
             self.error = task.exception()
+            traceback.clear_frames(self.error.__traceback__)
             self._stop_input("failed")
             self._change(VoiceState.FAILED)
         else:
             self._change(VoiceState.COMPLETED)
+        # A saved history item must not own the live player or producer callbacks.
+        self._speaker = self._notify = self._on_cancel = None
 
     def _stop_input(self, reason):
         if self.cancel_reason is not None:
@@ -147,7 +157,7 @@ class VoiceSession:
     async def interrupt(self):
         """Only stop this turn, even if another turn has already replaced it."""
         self._seal(discard=True)
-        if self._speaker.current is self._task and not self._task.cancelling():
+        if self._speaker is not None and self._speaker.current is self._task and not self._task.cancelling():
             self._speaker.interrupt()
         await asyncio.shield(asyncio.gather(self._task, return_exceptions=True))
 

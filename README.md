@@ -297,4 +297,4 @@ python -X utf8 -u generate.py "みなさん、こんにちは。" `
 
 ## 开发与验证
 
-按 [AGENTS.md](AGENTS.md) 新增对应的单元测试。安装时将 `requirements.txt` 换成 `requirements-dev.txt`，确保 FFmpeg 可用，在项目根目录运行 `python -m pytest -q` 和 `python -m pip check`。测试含每个 Python 文件不超过 300 行的检查。GitHub 工作流在推送及拉取请求时运行全套测试。模型文件和用户素材不进入测试仓库。
+可运行 `python soak.py --cycles 100` 做[多轮对话和长时间运行验证](docs/soak.md)。按 [AGENTS.md](AGENTS.md) 新增对应的单元测试。安装时将 `requirements.txt` 换成 `requirements-dev.txt`，确保 FFmpeg 可用，在项目根目录运行 `python -m pytest -q` 和 `python -m pip check`。测试含每个 Python 文件不超过 300 行的检查。GitHub 工作流在推送及拉取请求时运行全套测试。模型文件和用户素材不进入测试仓库。

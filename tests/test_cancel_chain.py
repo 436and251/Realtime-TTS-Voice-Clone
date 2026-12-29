@@ -17,6 +17,7 @@ CANCEL = {"type": "cancel"}
 
 def test_queued_dialogue_cancel_skips_inference_and_releases_capacity(tmp_path):
     from types import SimpleNamespace
+    from starlette.websockets import WebSocketState
     from conftest import ToneBackend
     from voice_service.dialogue import handle_dialogue
     from voice_service.engine import running_engine
@@ -25,7 +26,8 @@ def test_queued_dialogue_cancel_skips_inference_and_releases_capacity(tmp_path):
         async with running_engine(ToneBackend, tmp_path, 1, 1) as engine:
             events = asyncio.Queue()
             replies = asyncio.Queue()
-            ws = SimpleNamespace(receive=events.get, send_json=replies.put)
+            ws = SimpleNamespace(receive=events.get, send_json=replies.put,
+                                 application_state=WebSocketState.CONNECTED)
 
             def send(**message):
                 events.put_nowait({"type": "websocket.receive", "text": json.dumps(message)})

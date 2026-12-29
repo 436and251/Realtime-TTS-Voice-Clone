@@ -154,7 +154,7 @@ def create_app(factory, root, cache_size=10, max_jobs=8, warm_voice=None):
         except Exception:
             log.exception("Speech stream failed")
             await ws.send_json({"type": "error", "message": "语音合成失败"})
-        if ws.client_state.name == "CONNECTED":
+        if ws.client_state.name == ws.application_state.name == "CONNECTED":
             await ws.close()
 
     return app

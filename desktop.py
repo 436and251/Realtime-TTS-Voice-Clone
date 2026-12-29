@@ -150,6 +150,7 @@ class Speaker:
         if self.idle_player:
             self.idle_player.close()
             self.idle_player = None
+        self.current = self.trace = self._exchange = None
 
     def take_player(self, rate):
         player, self.idle_player = self.idle_player, None

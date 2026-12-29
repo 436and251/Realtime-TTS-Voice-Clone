@@ -90,3 +90,5 @@ class VoiceClient:
             await asyncio.gather(*self._tasks, return_exceptions=True)
         await self._speaker.__aexit__(None, None, None)
         self.current = None
+        self._defaults.clear()
+        self._on_state = None

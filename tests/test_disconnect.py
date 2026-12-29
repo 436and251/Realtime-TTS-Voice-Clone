@@ -7,6 +7,33 @@ from conftest import ToneBackend
 from voice_service.api import create_app
 
 
+def test_cancel_and_failed_pcm_send_do_not_reply_twice(tmp_path, caplog):
+    async def exercise():
+        app = create_app(ToneBackend, tmp_path)
+        incoming = asyncio.Queue()
+        incoming.put_nowait({"type": "websocket.connect"})
+        for msg in ['{"type":"start"}', '{"type":"delta","text":"Hello!"}', '{"type":"flush"}']:
+            incoming.put_nowait({"type": "websocket.receive", "text": msg})
+        dropped = False
+
+        async def send(frame):
+            nonlocal dropped
+            assert not dropped
+            if "bytes" in frame:
+                dropped = True
+                incoming.put_nowait({"type": "websocket.receive", "text": '{"type":"cancel"}'})
+                raise OSError("peer already closed")
+
+        scope = dict(type="websocket", path="/v1/dialogue", headers=[(b"host", b"localhost")],
+                     query_string=b"", scheme="ws")
+        async with app.router.lifespan_context(app):
+            await asyncio.wait_for(app(scope, incoming.get, send), 2)
+            assert app.state.engine.pending == 0 and dropped
+            assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("queued", [True, False])
 def test_http_disconnect_releases_admission(tmp_path, queued):
     async def exercise():
