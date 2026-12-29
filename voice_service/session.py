@@ -24,11 +24,13 @@ class VoiceState(StrEnum):
 class VoiceSession:
     """One event loop owns the input buffer and all state transitions."""
 
-    def __init__(self, speaker, limit, on_state, push):
+    def __init__(self, speaker, limit, on_state, push, on_cancel=None):
         self.id = uuid4().hex
         self.state = VoiceState.IDLE
         self.error = None
         self.rejected = False
+        self.cancel_reason = None
+        self._on_cancel = on_cancel
         self._speaker = speaker
         self._notify = on_state
         self._limit = limit
@@ -55,7 +57,7 @@ class VoiceSession:
     def _segment(self, rejected):
         if rejected:
             self.rejected = True
-            self._seal(discard=True)
+            self._stop_input("rejected")
         if self.state == VoiceState.RECEIVING:
             self._change(VoiceState.GENERATING)
 
@@ -68,12 +70,25 @@ class VoiceSession:
     def _done(self, task):
         self._seal(discard=True)
         if task.cancelled():
+            self._stop_input("interrupted")
             self._change(VoiceState.INTERRUPTED)
         elif task.exception() is not None:
             self.error = task.exception()
+            self._stop_input("failed")
             self._change(VoiceState.FAILED)
         else:
             self._change(VoiceState.COMPLETED)
+
+    def _stop_input(self, reason):
+        if self.cancel_reason is not None:
+            return
+        self.cancel_reason = reason
+        self._seal(discard=True)
+        if self._on_cancel:
+            try:
+                self._on_cancel(self, reason)
+            except Exception:
+                logging.getLogger(__name__).exception("Voice cancellation callback failed")
 
     def _seal(self, *, discard=False):
         self._sealed = True
@@ -134,7 +149,7 @@ class VoiceSession:
         self._seal(discard=True)
         if self._speaker.current is self._task and not self._task.cancelling():
             self._speaker.interrupt()
-        await asyncio.gather(self._task, return_exceptions=True)
+        await asyncio.shield(asyncio.gather(self._task, return_exceptions=True))
 
     async def close(self):
         await self.interrupt()

@@ -53,6 +53,54 @@ asyncio.run(main())
 - `await client.replace(...)` 和新一轮 `start()` 都会取消上一轮。应持有各自的会话对象，旧会话的 `interrupt()` 或 `close()` 不会停止新一轮。旧会话的等待者会收到 `asyncio.CancelledError`。正在执行的底层推理可能要等当前计算块完成才能释放。
 - `await client.close()` 会打断当前回答，等待连接清理并关闭设备。关闭后如需再次使用，请创建新的客户端。
 
+## 打断与上游取消
+
+手动停止用 `await client.interrupt()`。新回答直接调用 `await client.replace(...)`、`await client.start(...)` 或 `await client.play(...)`，不需要先等旧回答的网络连接关闭。只想取消某个指定回答时，调用它自己的 `await turn.interrupt()`。旧会话不会取消新会话。
+
+`client.play(deltas())` 会取消正在获取下一段文本的任务，并关闭支持 `aclose()` 的迭代器。如果大模型由独立的生产任务驱动，可在客户端或单轮选项里提供同步回调 `on_cancel(session, reason)`。推荐将回调绑定到本轮专属的生产任务或停止信号。
+
+```python
+import asyncio
+
+async def speak_reply(client, deltas):
+    stop = asyncio.Event()
+    turn = await client.start(on_cancel=lambda session, reason: stop.set())
+
+    async def produce():
+        async for text in deltas:
+            if stop.is_set() or not await turn.write(text):
+                return
+
+    producer = asyncio.create_task(produce())
+    stopping = asyncio.create_task(stop.wait())
+    try:
+        await asyncio.wait((producer, stopping), return_when=asyncio.FIRST_COMPLETED)
+        if producer.done():
+            await producer
+        return await turn.finish()
+    finally:
+        stopping.cancel()
+        producer.cancel()
+        await asyncio.gather(producer, stopping, return_exceptions=True)
+        await turn.close()
+```
+
+回调每轮最多执行一次，首次原因保存在 `turn.cancel_reason`。正常完成时不调用回调，原因保持 `None`。
+
+| 原因 | 含义 |
+|---|---|
+| `interrupted` | 主动打断或取消本轮播放任务 |
+| `replaced` | 新一轮接替旧回答 |
+| `closed` | 客户端关闭尚未结束的会话 |
+| `upstream_cancelled` | 上游异步文本流自行取消 |
+| `server_cancelled` | 服务端返回取消事件 |
+| `rejected` | 朗读门控拒绝后续文本，停止生产，保留提示语播放 |
+| `failed` | 服务、连接、播放器或生产任务失败 |
+
+回调在事件循环里执行，应快速返回。仅停止本轮的外部生产者，避免取消负责等待提示语播完的任务。长时间运行的第三方请求需要由上层调用其取消接口，SDK 无法强制终止不响应取消的线程。输入停止原因和最终状态分别记录，例如拒读提示播完后状态为 `completed`。
+
+打断时优先取消本地播放与文本发送，丢弃未播音频。如果服务端尚未返回终止事件，客户端尝试在 100 毫秒内发出原有协议的 `cancel` 帧，发送失败时通过断开连接取消。该时限仅针对发帧。播放器清理、连接关闭和上游退出分别耗时，服务端已经启动的原生计算仍需等当前块返回。可使用[性能报告](metrics.md)区分停播和推理释放耗时。
+
 ## 整轮播放调度
 
 本地服务在每轮开始时按推理设备和 `strategy` 选择调度方式。更新服务和客户端后重启即可生效。`VoiceClient`、`Speaker` 和命令行共用同一个播放器。

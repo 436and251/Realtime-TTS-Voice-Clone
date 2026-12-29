@@ -117,7 +117,7 @@ Set-Location 'D:\Code-Programmes\voice-maker'
 python -X utf8 desktop.py --voice suis --language zh
 ```
 
-输入一段话并回车，随时输入新回复替换当前语音，输入 `/stop` 停止，`/quit` 退出。省略 `--voice suis` 可使用基础声音。只在内存中播放。上游程序也可以把一轮 UTF-8 增量文本写入 `python -X utf8 desktop.py --stdin --voice suis` 的标准输入，及时刷新输出，关闭管道表示本轮结束。
+输入一段话并回车，随时输入新回复替换当前语音，参见[打断与上游取消](docs/voice-client.md#打断与上游取消)。输入 `/stop` 停止，`/quit` 退出。省略 `--voice suis` 可使用基础声音。只在内存中播放。上游程序也可以把一轮 UTF-8 增量文本写入 `python -X utf8 desktop.py --stdin --voice suis` 的标准输入，及时刷新输出，关闭管道表示本轮结束。
 
 ### 接入桌面助手
 

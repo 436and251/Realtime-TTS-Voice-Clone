@@ -43,7 +43,8 @@ class VoiceClient:
         self._check_open()
         settings = self._defaults | options
         listener = settings.pop("on_state", self._on_state)
-        turn = VoiceSession(self._speaker, self._limit, listener, source is None)
+        on_cancel = settings.pop("on_cancel", None)
+        turn = VoiceSession(self._speaker, self._limit, listener, source is None, on_cancel)
         stream = turn._stream() if source is None else source
         task = self._speaker.play(stream, _listener=turn, **settings)
         # Replaced sockets may still be closing while the next reply starts.
@@ -83,6 +84,7 @@ class VoiceClient:
         if self._closed:
             return
         self._closed = True
+        self._speaker._stop("closed")
         await self.interrupt()
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
