@@ -30,7 +30,7 @@ class InferenceBackend(Protocol):
 
 @dataclass
 class Continuation:
-    """Single-use context for two clauses of the same reply."""
+    """Per-reply sampling state and single-use acoustic context."""
     text: str = ""
     source: ref | None = None
     features: object = None
@@ -111,8 +111,12 @@ class VoxBackend:
         return self.model.build_prompt_cache(**options)
 
     def generate_linked(self, text, voice, steps, link):
+        first = not link.started
         with seeded(link, voice, text, steps, self.device):
-            yield from self._clauses(text, voice, steps, link)
+            if first or link.source is not None:
+                yield from self._clauses(text, voice, steps, link)
+            else:
+                yield from self.generate(text, voice, steps, True)
 
     def _clauses(self, text, voice, steps, link):
         # Do not turn reference-only cloning into continuation. It can carry
@@ -127,6 +131,8 @@ class VoxBackend:
                 voice = self.model.merge_prompt_cache(
                     voice, link.text, link.features.to(source)
                 )
+            # The first clause conditions only its immediate continuation.
+            link.source = link.features = None
             yield from self.generate(text, voice, steps, True)
             return
 

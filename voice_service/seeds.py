@@ -55,6 +55,7 @@ def seeded(link, voice, text, steps, device):
     """Save only RNG state, never pin a cached GPU prompt during a client pause."""
     first, link.started = not link.started, True
     current, link.tempo = link.tempo, 1.0
+    previous, link.rng = link.rng, None
     if link.path is None or not voice or device == "mps":
         yield
         return
@@ -62,7 +63,6 @@ def seeded(link, voice, text, steps, device):
     if source is None:
         yield
         return
-    previous, link.rng = link.rng, None
     if first:
         mode = "ultimate" if voice.get("mode") == "ref_continuation" else "regular"
         entry = _selection(link.path, text, mode, steps, link.language)
@@ -88,7 +88,6 @@ def seeded(link, voice, text, steps, device):
         else:
             generator.set_state(previous[1])
         yield
-        if previous is None:
-            link.rng = ref(source), generator.get_state()
+        link.rng = ref(source), generator.get_state()
     finally:
         generator.set_state(original)

@@ -131,3 +131,15 @@ def test_tempo_is_scoped_to_reviewed_seed_pair(tmp_path):
         link = Continuation(path=path, language="zh")
         list(backend.generate_linked("hello,", voice, 6, link))
         assert link.tempo == 1.
+
+
+def test_four_clauses_keep_seed_and_speed_without_leaking_state(tmp_path):
+    backend = VoxBackend(Model(), "cpu")
+    link = Continuation(path=archive(tmp_path, tempo={"919": .92}), language="zh")
+    voice = {"mode": "reference", "ref_audio_feat": torch.zeros(1)}
+    expected = torch.rand(4, generator=torch.Generator().manual_seed(919)).tolist()
+    for text, sample in zip(("hello,", "second", "third", "fourth"), expected):
+        before = torch.get_rng_state()
+        assert list(backend.generate_linked(text, voice, 6, link))[0].item() == sample
+        assert link.tempo == .92
+        assert torch.equal(before, torch.get_rng_state())

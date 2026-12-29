@@ -125,3 +125,20 @@ def test_startup_holds_short_filtered_output_and_flushes_short_reply():
     assert not change.push(tone(160))
     assert len(change.finish()) >= len(tone(160))
     assert not change.finish()
+
+
+def test_startup_removes_only_digital_padding_after_quiet_decoder_tail(monkeypatch):
+    change = Tempo(RATE, .92, startup_ms=180)
+    tail = b"\x32\0" * (48 * 70)
+    weak = b"\x0a\0" * (48 * 40)
+    data = tail + bytes(190 * 96) + weak
+    monkeypatch.setattr(change, "_process", lambda pcm: pcm)
+    assert change.push(data) == tail + bytes(100 * 96) + weak
+    assert change.push(data) == data
+
+
+def test_startup_preserves_real_pause_and_short_reserve(monkeypatch):
+    for pcm in (tone(70) + bytes(230 * 96), bytes(200 * 96), b"\x01\0" * (48 * 300)):
+        change = Tempo(RATE, .92, startup_ms=180)
+        monkeypatch.setattr(change, "_process", lambda data: data)
+        assert change.push(pcm) == pcm

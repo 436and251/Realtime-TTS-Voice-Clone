@@ -91,7 +91,8 @@ class LeadingTrim:
 
     def __call__(self, pcm, *, extra_windows=0):
         if self.started:
-            return pcm
+            prefix, self.pending = self.pending, b""
+            return prefix + pcm
         now = monotonic()
         # A partial window could contain a consonant. Keep it unchanged.
         offset = 0
@@ -102,8 +103,12 @@ class LeadingTrim:
                 self.previous = now
                 return b""
         self.started = True
+        # A late attack leaves room to wait for one packet instead of
+        # starving the device during its initial prefetch. Keep the attack.
+        if self.previous is None and 12 * self.window <= offset < len(pcm) <= 16 * self.window:
+            self.pending = pcm[offset - 8 * self.window:]
+            return b""
         # Budget 50 ms of device prefetch plus 10 ms of scheduling jitter.
-        # Keep existing samples only. Never delay speech waiting for a packet.
         minimum = 16
         if self.previous is not None:
             interval = ceil(round((now - self.previous) * 100, 6))

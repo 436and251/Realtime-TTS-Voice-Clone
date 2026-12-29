@@ -37,10 +37,28 @@ class Tempo:
         self.startup.extend(data)
         if len(self.startup) < self.startup_bytes:
             return b""
+        data = self._compact_startup()
         self.startup_bytes = 0
-        data = bytes(self.startup)
         self.startup.clear()
         return data
+
+    def _compact_startup(self):
+        # Keep at least one 160 ms packet plus 50 ms of device prefetch.
+        window = 2 * (self.rate // 100)
+        spare = len(self.startup) - max(self.startup_bytes, 21 * window)
+        if spare < window:
+            return bytes(self.startup)
+        # A faint decoder tail can precede a long run of digital zeros.
+        # Preserve the tail, all nonzero samples and pauses after speech.
+        start = 8 * window
+        prefix = np.frombuffer(self.startup, "<i2", count=start // 2)
+        if prefix.min() <= -64 or prefix.max() >= 64:
+            return bytes(self.startup)
+        end = start
+        silence = bytes(window)
+        while end + window <= start + spare and self.startup.startswith(silence, end):
+            end += window
+        return bytes(self.startup[:start] + self.startup[end:])
 
     def _process(self, pcm):
         if not pcm:

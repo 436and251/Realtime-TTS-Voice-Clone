@@ -89,7 +89,7 @@ async def deliver_clause(ws, engine, request, event, join, link, metrics=None):
         await deliver(ws, engine, request, None, checked, metrics=metrics)
         if not heard:
             raise ValueError("连续两次合成未检测到有效音频")
-    return link if event["index"] == 0 else None
+    return link
 
 
 async def synthesize(ws, engine, queue, options, metrics=None):
@@ -110,8 +110,9 @@ async def synthesize(ws, engine, queue, options, metrics=None):
         if early and index < 2 and not request.rejected:
             link = await deliver_clause(ws, engine, request, event, join, link, metrics)
         else:
-            link = None
-            await deliver(ws, engine, request, event, metrics=metrics)
+            if not early or request.rejected or not link or link.rng is None:
+                link = None
+            await deliver(ws, engine, request, event, link=link, metrics=metrics)
         if request.rejected:
             # Do not speak the rest of a multi-line code block.
             break

@@ -159,3 +159,45 @@ def test_keep_device_and_jitter_reserve_for_normal_packet_times(monkeypatch, int
 def test_first_packet_without_speed_estimate_keeps_available_160ms():
     pcm = bytes(960 * 10) + b"\x40\x01" * 480 * 6
     assert buffer.LeadingTrim(48000)(pcm) == pcm
+
+
+def test_late_first_attack_waits_for_reserve_without_losing_weak_audio():
+    trim = buffer.LeadingTrim(48000)
+    window = bytes(960)
+    weak = b"\x0d\0" * 96 + bytes(768)
+    click = bytes(2700) + b"\x23\x01" * 42
+    packet = click.ljust(15 * 960, b"\0") + weak
+    assert trim(packet) == b""
+    assert trim.pending == window * 8 + weak
+    speech = b"\x10\x01" * 7680
+    assert trim(speech) == window * 8 + weak + speech
+    assert not trim.pending
+    assert trim(speech) == speech
+
+
+def test_single_packet_late_onset_is_flushed_through_clause_join(tmp_path, monkeypatch):
+    import numpy as np
+    from fastapi.testclient import TestClient
+    from conftest import ToneBackend
+    from voice_service.api import create_app
+
+    from voice_service import segmentation
+
+    ticks = iter([1., 1.5])
+    monkeypatch.setattr(segmentation, "monotonic", lambda: next(ticks))
+    attack = b"\x11\x01" * 160
+
+    class Short(ToneBackend):
+        def generate(self, *args):
+            yield np.frombuffer(bytes(320 * 15) + attack, "<i2") / 32768
+
+    with TestClient(create_app(Short, tmp_path), base_url="http://localhost") as client:
+        with client.websocket_connect("ws://localhost/v1/dialogue") as ws:
+            ws.send_json({"type": "start", "strategy": "realtime"})
+            ws.send_json({"type": "delta", "text": "雨がやんだら"})
+            ws.send_json({"type": "delta", "text": "、"})
+            ws.send_json({"type": "end"})
+            assert ws.receive_json()["type"] == "start"
+            assert ws.receive_json()["type"] == "segment"
+            assert ws.receive_bytes() == bytes(320 * 8) + attack
+            assert ws.receive_json()["type"] == "done"

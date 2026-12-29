@@ -36,10 +36,11 @@ async def deliver(ws, engine, request, header, adjust=None, link=None, metrics=N
                 if adjust:
                     pcm = adjust(pcm)
                 await enqueue(tempo.push(pcm) if tempo else pcm)
+            if trim and trim.pending and (trim.started or not adjust):
+                pcm = adjust(trim.pending) if adjust else trim.pending
+                await enqueue(tempo.push(pcm) if tempo else pcm)
             if tempo:
                 await enqueue(tempo.finish())
-            if trim and trim.pending and not adjust:
-                await packets.put(trim.pending)
         await packets.put(None)
 
     async def send():

@@ -124,3 +124,44 @@ def test_reference_only_mode_does_not_propagate_generated_style():
         samples = list(backend.generate_linked(text, voice, 6, link))
         assert samples[0].item() == 0.25
         assert link.features is None
+
+
+def test_dialogue_keeps_reviewed_settings_beyond_join(monkeypatch):
+    import asyncio
+    from voice_service import dialogue
+
+    seen = []
+
+    async def record(ws, engine, request, header, adjust=None, link=None, metrics=None):
+        seen.append(link)
+        if link is not None:
+            link.rng = ("source", "state")
+            link.tempo = .92
+        if adjust:
+            adjust(b"\x10\x03" * 1600)
+
+    monkeypatch.setattr(dialogue, "deliver", record)
+    queue = asyncio.Queue()
+    for text in ("雨がやんだら、", "出発。", "再見。", "またね。"):
+        queue.put_nowait((text, True))
+    queue.put_nowait(None)
+    asyncio.run(dialogue.synthesize(None, VoxBackend(ContinuationModel(), "cpu"), queue,
+                                    dict(strategy="realtime", language="ja")))
+    assert len(seen) == 4
+    assert all(link is seen[0] for link in seen)
+
+
+def test_reviewed_third_clause_uses_original_prompt_and_keeps_tempo(tmp_path):
+    from voice_service.backend import Continuation
+    from test_seeds import archive
+
+    backend = VoxBackend(ContinuationModel(), "cpu")
+    path = archive(tmp_path, language="ja", mode="ultimate",
+                   approved={"雨がやんだら、": 919}, tempo={"919": .92})
+    voice = dict(backend.prepare(path, "元。"), ref_audio_feat=torch.zeros(1))
+    link = Continuation(path=path, language="ja")
+    for index, text in enumerate(("雨がやんだら、", "出発。", "またね。")):
+        audio = list(backend.generate_linked(text, voice, 6, link))
+        assert len(audio) == 2
+        assert link.tempo == .92
+        assert (link.features is not None) == (index == 0)
