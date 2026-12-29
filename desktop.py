@@ -15,6 +15,7 @@ from voice_service.exchange import Exchange, cancel_once
 from voice_service.playback import Player
 from voice_service.playback_metrics import PlaybackMetrics
 from voice_service.session import FLUSH
+from voice_service.lifecycle import add_service_options, service_context
 
 
 async def send_text(ws, deltas, trace, *, close_on_cancel=True):
@@ -238,7 +239,13 @@ async def console():
     parser.add_argument("--stdin", action="store_true", help="从 UTF-8 管道接收一轮增量文本")
     parser.add_argument("--strategy", default="auto",
                         choices=["auto", "buffered", "complete", "realtime"])
+    add_service_options(parser)
     args = parser.parse_args()
+    async with service_context(args):
+        await run_console(args)
+
+
+async def run_console(args):
     speaker = Speaker(args.port)
     options = dict(voice=args.voice, language=args.language, strategy=args.strategy)
     if args.metrics:
@@ -263,4 +270,7 @@ async def console():
 
 
 if __name__ == "__main__":
-    asyncio.run(console())
+    try:
+        asyncio.run(console())
+    except (RuntimeError, OSError, ValueError) as exc:
+        raise SystemExit(f"语音播放失败，{exc}")

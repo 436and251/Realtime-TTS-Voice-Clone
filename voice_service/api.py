@@ -5,6 +5,7 @@ import json
 from contextlib import asynccontextmanager
 from io import BytesIO
 import logging
+import os
 import wave
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -85,6 +86,11 @@ def create_app(factory, root, cache_size=10, max_jobs=8, warm_voice=None):
         if not allowed_origin(request):
             return Response(status_code=403)
         return await call_next(request)
+
+    @app.get("/v1/health")
+    async def health():
+        return {"service": "voice-maker", "ready": True, "pid": os.getpid(),
+                "device": app.state.engine.backend.device}
 
     @app.get("/v1/status")
     async def status():

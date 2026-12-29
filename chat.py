@@ -11,6 +11,7 @@ import httpx
 
 from chat_stream import ChatStream, LOCAL_API
 from voice_client import VoiceClient
+from voice_service.lifecycle import add_service_options, service_context
 
 
 async def speak_reply(http, voice, model, prompt, *, base_url=LOCAL_API, api_key=None, metrics=False):
@@ -44,9 +45,15 @@ async def main():
     parser.add_argument("--port", type=int, default=9880, help="本地语音服务端口")
     parser.add_argument("--strategy", default="auto", choices=["auto", "realtime", "buffered", "complete"])
     parser.add_argument("--metrics", action="store_true")
+    add_service_options(parser)
     args = parser.parse_args()
     if not args.prompt.strip() or not args.model.strip():
         parser.error("提问和模型名称不能为空")
+    async with service_context(args):
+        await run_console(args)
+
+
+async def run_console(args):
     async with httpx.AsyncClient(timeout=httpx.Timeout(90, connect=10), trust_env=False) as http:
         async with VoiceClient(args.port, voice=args.voice, language=args.language,
                                strategy=args.strategy) as voice:
@@ -59,5 +66,5 @@ if __name__ == "__main__":
         asyncio.run(main())
     except KeyboardInterrupt:
         raise SystemExit(130)
-    except (RuntimeError, OSError) as exc:
+    except (RuntimeError, OSError, ValueError) as exc:
         raise SystemExit(f"语音对话失败，{exc}")

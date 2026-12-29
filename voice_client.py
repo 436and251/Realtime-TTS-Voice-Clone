@@ -4,17 +4,23 @@ import asyncio
 from collections.abc import AsyncIterable
 
 from desktop import Speaker
+from voice_service.lifecycle import LocalService, ServiceState
 from voice_service.session import VoiceSession, VoiceState
 
-__all__ = ["VoiceClient", "VoiceSession", "VoiceState"]
+__all__ = ["LocalService", "ServiceState", "VoiceClient", "VoiceSession", "VoiceState"]
 
 
 class VoiceClient:
     """Use one client per playback channel and asyncio event loop."""
 
-    def __init__(self, port=9880, *, queue_size=64, on_state=None, **defaults):
+    def __init__(self, port=9880, *, queue_size=64, on_state=None, auto_start=False,
+                 device="auto", warm_voice=None, startup_timeout=180, **defaults):
         if type(queue_size) is not int or queue_size < 1:
             raise ValueError("queue_size must be a positive integer")
+        self.service = None
+        if auto_start:
+            self.service = LocalService(port, device=device, warm_voice=warm_voice,
+                                        startup_timeout=startup_timeout)
         self._speaker = Speaker(port)
         self._defaults = defaults
         self._on_state = on_state
@@ -29,7 +35,14 @@ class VoiceClient:
 
     async def __aenter__(self):
         self._check_open()
-        await self._speaker.__aenter__()
+        if self.service:
+            await self.service.start()
+        try:
+            await self._speaker.__aenter__()
+        except BaseException:
+            if self.service:
+                await self.service.close()
+            raise
         return self
 
     async def __aexit__(self, *exc):
@@ -56,6 +69,9 @@ class VoiceClient:
 
     async def start(self, **options) -> VoiceSession:
         """Start a push session. The first write need not wait for the handshake."""
+        if self.service and self.service.state != ServiceState.READY:
+            self._check_open()
+            await self.service.start()
         return self._begin(None, options)
 
     async def replace(self, **options) -> VoiceSession:
@@ -65,6 +81,9 @@ class VoiceClient:
         """Play an existing asynchronous text stream and wait for completion."""
         if not isinstance(deltas, AsyncIterable):
             raise TypeError("Expected an async iterable of text deltas")
+        if self.service and self.service.state != ServiceState.READY:
+            self._check_open()
+            await self.service.start()
         source = aiter(deltas)
         turn = self._begin(source, options)
         try:
@@ -84,6 +103,13 @@ class VoiceClient:
         if self._closed:
             return
         self._closed = True
+        try:
+            await self._close_playback()
+        finally:
+            if self.service:
+                await self.service.close()
+
+    async def _close_playback(self):
         self._speaker._stop("closed")
         await self.interrupt()
         if self._tasks:
