@@ -11,7 +11,7 @@ MAX_TURN_BYTES = 256 * 1024 * 1024
 MAX_TURN_PACKETS = 65536
 
 
-def open_output(sd, **options):
+def _output_routes(sd, **options):
     # Avoid MME buffering without redirecting audio to another endpoint.
     if sys.platform == "win32" and hasattr(sd, "query_hostapis"):
         try:
@@ -22,10 +22,16 @@ def open_output(sd, **options):
                     if host["name"] == "Windows WASAPI":
                         index = host["default_output_device"]
                         if index >= 0 and sd.query_devices(index)["name"] == current["name"]:
-                            return sd.RawOutputStream(device=index, latency=0.04, **options)
+                            original = current["index"]
+                            stream = sd.RawOutputStream(device=index, latency=0.04, **options)
+                            return stream, lambda: sd.RawOutputStream(device=original, latency="low", **options)
         except (sd.PortAudioError, OSError, ValueError):
             logging.getLogger(__name__).debug("Cannot use shared WASAPI", exc_info=True)
-    return sd.RawOutputStream(latency="low", **options)
+    return sd.RawOutputStream(latency="low", **options), None
+
+
+def open_output(sd, **options):
+    return _output_routes(sd, **options)[0]
 
 
 class Player:
@@ -45,7 +51,8 @@ class Player:
             loop.call_soon_threadsafe(self.finished.set)
 
         self.stop = sd.CallbackStop
-        self.stream = open_output(
+        self._device_errors = (getattr(sd, "PortAudioError", OSError), OSError)
+        self.stream, self._fallback = _output_routes(
             sd, samplerate=rate, channels=1, dtype="int16",
             callback=self._render,
             finished_callback=signal_finished,
@@ -83,13 +90,32 @@ class Player:
         if self.metrics:
             self.metrics.enqueue(len(pcm) // 2)
 
+    def _start(self):
+        first = self.blocks[0]
+        try:
+            self.stream.start()
+        except self._device_errors:
+            if not self._fallback:
+                raise
+            self.stream.close()
+            self.stream = None
+            # A synchronous callback may already have played part of the reply.
+            # Never replay or skip that prefix on another stream.
+            if not self.blocks or self.blocks[0] is not first:
+                raise
+            self.finished = asyncio.Event()
+            fallback, self._fallback = self._fallback, None
+            logging.getLogger(__name__).warning("WASAPI 启动失败，正在用同一设备的 MME 接口重试")
+            self.stream = fallback()
+            self.stream.start()
+        self.started = True
+
     def start_turn(self):
         # No further writes. Even a synchronous first callback can drain the
         # entire turn without depending on the event loop to feed more PCM.
         if self.blocks:
             self.ending = True
-            self.stream.start()
-            self.started = True
+            self._start()
 
     async def write(self, pcm):
         if len(pcm) % 2:
@@ -106,8 +132,7 @@ class Player:
             self.blocks.append(block)
             # Some drivers request more than 20 ms synchronously during start().
             if not self.started and (len(self.blocks) == 100 or offset + self.block_bytes >= len(data)):
-                self.stream.start()
-                self.started = True
+                self._start()
 
     async def finish(self):
         self.ending = True
@@ -154,5 +179,6 @@ class Player:
             if self.started and not self.finished.is_set():
                 self.stream.abort()
         finally:
-            self.stream.close()
+            if self.stream is not None:
+                self.stream.close()
             self.blocks.clear()

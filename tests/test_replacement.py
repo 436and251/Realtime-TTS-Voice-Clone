@@ -49,7 +49,10 @@ def test_replacement_reuses_only_successfully_aborted_device(devices, monkeypatc
     asyncio.run(asyncio.wait_for(exercise(), 3))
 
 
-def test_persistent_speaker_loads_driver_off_loop_without_opening_device(monkeypatch):
+@pytest.mark.parametrize("platform", ["win32", "linux", "darwin"])
+def test_speaker_initializes_driver_on_platform_thread_without_opening_device(monkeypatch, platform):
+    import sys
+    monkeypatch.setattr(sys, "platform", platform)
     import threading
     import importlib
     main_thread = threading.get_ident()
@@ -68,6 +71,7 @@ def test_persistent_speaker_loads_driver_off_loop_without_opening_device(monkeyp
         assert not observed
         async with speaker:
             assert speaker.idle_player is None
-            assert len(observed) == 1 and observed[0] != main_thread
+            assert len(observed) == 1
+            assert (observed[0] == main_thread) == (platform == "win32")
 
     asyncio.run(exercise())

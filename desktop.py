@@ -140,7 +140,12 @@ class Speaker:
     async def __aenter__(self):
         # PortAudio enumerates devices at import. Open the actual stream only
         # once the server has announced its sample rate.
-        await asyncio.to_thread(importlib.import_module, "sounddevice")
+        # Windows WASAPI can fail at start if PortAudio was initialized on
+        # a worker thread instead of the thread that opens and starts streams.
+        if sys.platform == "win32":
+            importlib.import_module("sounddevice")
+        else:
+            await asyncio.to_thread(importlib.import_module, "sounddevice")
         self.keep_open = True
         return self
 
