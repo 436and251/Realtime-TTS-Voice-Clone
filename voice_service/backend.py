@@ -3,7 +3,10 @@
 from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import dataclass
+import os
 from pathlib import Path
+import sys
+import tempfile
 from typing import Protocol
 from weakref import ref
 
@@ -65,6 +68,10 @@ class VoxBackend:
     @classmethod
     def load(cls, requested="auto", threads=8, cpu_optimizations=True, *,
              dit_preconvert=True, performance_cores=False):
+        # librosa imports Numba on the first prompt. On Windows its write probe
+        # can retry for minutes inside a read-only virtual environment.
+        if sys.platform == "win32" and not os.environ.get("NUMBA_CACHE_DIR"):
+            os.environ["NUMBA_CACHE_DIR"] = str(Path(tempfile.gettempdir()) / "voice-maker-numba")
         import torch
         from voxcpm import VoxCPM
 

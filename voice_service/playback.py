@@ -9,6 +9,8 @@ from collections import deque
 # Bound both PCM and per-packet overhead without spilling private speech to disk.
 MAX_TURN_BYTES = 256 * 1024 * 1024
 MAX_TURN_PACKETS = 65536
+STALL_SECONDS = 5
+STALL_MESSAGE = "播放设备未响应，请检查默认输出设备后重试"
 
 
 def _output_routes(sd, **options):
@@ -117,13 +119,23 @@ class Player:
             self.ending = True
             self._start()
 
+    async def _wait_for_space(self):
+        # A disconnected device may stop invoking both callbacks. Bound the
+        # wait only when the streaming queue is full, never on normal writes.
+        try:
+            async with asyncio.timeout(STALL_SECONDS):
+                while len(self.blocks) >= 100 and not self.finished.is_set():
+                    await asyncio.sleep(0.01)
+        except TimeoutError as exc:
+            raise TimeoutError(STALL_MESSAGE) from exc
+
     async def write(self, pcm):
         if len(pcm) % 2:
             raise ValueError("PCM16 数据不完整")
         data = memoryview(pcm)
         for offset in range(0, len(data), self.block_bytes):
-            while len(self.blocks) >= 100 and not self.finished.is_set():
-                await asyncio.sleep(0.01)
+            if len(self.blocks) >= 100:
+                await self._wait_for_space()
             if self.finished.is_set():
                 raise RuntimeError("音频设备意外停止")
             block = data[offset:offset + self.block_bytes]
@@ -142,11 +154,11 @@ class Player:
             while True:
                 remaining = len(self.blocks)
                 try:
-                    await asyncio.wait_for(self.finished.wait(), timeout=5)
+                    await asyncio.wait_for(self.finished.wait(), timeout=STALL_SECONDS)
                     break
-                except TimeoutError:
+                except TimeoutError as exc:
                     if not self.turn_bytes or len(self.blocks) >= remaining:
-                        raise
+                        raise TimeoutError(STALL_MESSAGE) from exc
             if self.blocks:
                 raise RuntimeError("音频设备意外停止")
 

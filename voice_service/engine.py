@@ -110,6 +110,7 @@ class Engine:
 
 @asynccontextmanager
 async def running_engine(factory, root, cache_size, max_jobs, warm_voice=None):
+    warm_path = VoiceLibrary(root).find(warm_voice) if warm_voice is not None else None
     worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tts")
     resources = ExitStack()
 
@@ -123,9 +124,8 @@ async def running_engine(factory, root, cache_size, max_jobs, warm_voice=None):
     try:
         backend = await asyncio.get_running_loop().run_in_executor(worker, initialize)
         engine = Engine(backend, root, worker, cache_size, max_jobs)
-        if warm_voice is not None:
-            path = engine.library.find(warm_voice)
-            await asyncio.get_running_loop().run_in_executor(worker, engine.voices.warm, path)
+        if warm_path is not None:
+            await asyncio.get_running_loop().run_in_executor(worker, engine.voices.warm, warm_path)
         yield engine
     finally:
         cleanup = worker.submit(resources.close)

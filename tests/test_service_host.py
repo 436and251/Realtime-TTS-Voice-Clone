@@ -117,7 +117,11 @@ def test_server_sets_windows_numba_cache_before_model_loading(monkeypatch, tmp_p
     if platform == "win32" and not custom:
         expected = str(tmp_path / "voice-maker-numba")
 
+    monkeypatch.setitem(sys.modules, "torch", None)
+
     def create(factory, root, **options):
+        with pytest.raises(ModuleNotFoundError, match="torch"):
+            factory()
         assert os.environ.get("NUMBA_CACHE_DIR") == expected
         return "app"
 

@@ -241,10 +241,12 @@ def test_warm_voice_keeps_regular_when_only_one_entry_possible(tmp_path, capacit
 def test_missing_warm_voice_reports_startup_error(tmp_path):
     from fastapi.testclient import TestClient
     from voice_service.api import create_app
-    from conftest import ToneBackend
+
+    def load():
+        pytest.fail("invalid template should fail before loading model")
 
     with pytest.raises(ValueError, match="找不到参考音频"):
-        with TestClient(create_app(ToneBackend, tmp_path, warm_voice="missing")):
+        with TestClient(create_app(load, tmp_path, warm_voice="missing")):
             pytest.fail("invalid startup voice accepted")
 
 

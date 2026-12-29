@@ -97,6 +97,23 @@ def kill_process_tree(child):
         pass
 
 
+def startup_failure(code, warm_voice):
+    # A windowless child may have no visible stderr. Diagnose only on failure.
+    from importlib.util import find_spec
+    from .voices import VoiceLibrary
+
+    message = f"语音服务启动失败，退出码 {code}"
+    missing = [name for name in ("fastapi", "uvicorn", "torch", "voxcpm") if find_spec(name) is None]
+    if missing:
+        return f"{message}，当前解释器 {sys.executable} 缺少 {', '.join(missing)}"
+    if warm_voice:
+        try:
+            VoiceLibrary(Path(__file__).resolve().parents[1] / "references").find(warm_voice)
+        except ValueError as exc:
+            return f"{message}，预热模板 {warm_voice} 无效，{exc}"
+    return f"{message}，请检查服务日志"
+
+
 class _Instance:
     """One port on one event loop. Borrowed servers never have a process handle."""
 
@@ -128,7 +145,7 @@ class _Instance:
                 child = self.process
                 if child and child.returncode is not None:
                     if child.returncode != PORT_BUSY:
-                        raise RuntimeError(f"语音服务启动失败，退出码 {child.returncode}，请检查服务日志")
+                        raise RuntimeError(startup_failure(child.returncode, config.warm_voice))
                     # A concurrent launcher reserved the port before our child.
                     self.process = child = None
                 info = await probe(http, config.port)
