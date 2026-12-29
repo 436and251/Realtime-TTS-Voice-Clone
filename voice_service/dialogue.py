@@ -124,6 +124,10 @@ async def handle_dialogue(ws, engine):
     start = Start.model_validate_json(first.get("text") or "")
     options = start.model_dump(exclude={"type", "metrics"})
     header = {"type": "start", "sample_rate": engine.rate, "format": "pcm_s16le", "channels": 1}
+    # Keep generation and the wire stream incremental. Only the local player
+    # needs to defer startup when later segments can arrive slower than speech.
+    if start.strategy == "auto" and engine.backend.device == "cpu":
+        header["playback"] = "turn"
     metrics = None
     if start.metrics:
         metrics = GenerationMetrics(engine.rate, engine.backend.device, start.steps)

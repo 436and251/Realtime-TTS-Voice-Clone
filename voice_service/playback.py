@@ -6,6 +6,11 @@ import sys
 from collections import deque
 
 
+# Bound both PCM and per-packet overhead without spilling private speech to disk.
+MAX_TURN_BYTES = 256 * 1024 * 1024
+MAX_TURN_PACKETS = 65536
+
+
 def open_output(sd, **options):
     # Avoid MME buffering without redirecting audio to another endpoint.
     if sys.platform == "win32" and hasattr(sd, "query_hostapis"):
@@ -30,6 +35,7 @@ class Player:
         self.rate = rate
         self.metrics = None
         self.blocks = deque()
+        self.turn_bytes = 0
         self.block_bytes = 2 * (rate // 50)  # 20 ms of mono PCM16
         self.started = self.ending = False
         self.finished = asyncio.Event()
@@ -64,6 +70,27 @@ class Player:
         if self.ending and not self.blocks:
             raise self.stop
 
+    def buffer_turn(self, pcm):
+        """Retain original packet views until the complete reply is ready."""
+        if not pcm:
+            return
+        if len(pcm) % 2:
+            raise ValueError("PCM16 数据不完整")
+        if self.turn_bytes + len(pcm) > MAX_TURN_BYTES or len(self.blocks) >= MAX_TURN_PACKETS:
+            raise ValueError("整轮音频超过缓冲上限，请拆分回复或改用 buffered 策略")
+        self.blocks.append(memoryview(pcm))
+        self.turn_bytes += len(pcm)
+        if self.metrics:
+            self.metrics.enqueue(len(pcm) // 2)
+
+    def start_turn(self):
+        # No further writes. Even a synchronous first callback can drain the
+        # entire turn without depending on the event loop to feed more PCM.
+        if self.blocks:
+            self.ending = True
+            self.stream.start()
+            self.started = True
+
     async def write(self, pcm):
         if len(pcm) % 2:
             raise ValueError("PCM16 数据不完整")
@@ -85,8 +112,16 @@ class Player:
     async def finish(self):
         self.ending = True
         if self.started:
-            # Allow for two seconds of queued PCM plus device latency.
-            await asyncio.wait_for(self.finished.wait(), timeout=5)
+            # Keep the original stall deadline, but allow a long preloaded
+            # turn to take as many intervals as needed while it drains.
+            while True:
+                remaining = len(self.blocks)
+                try:
+                    await asyncio.wait_for(self.finished.wait(), timeout=5)
+                    break
+                except TimeoutError:
+                    if not self.turn_bytes or len(self.blocks) >= remaining:
+                        raise
             if self.blocks:
                 raise RuntimeError("音频设备意外停止")
 
@@ -95,6 +130,7 @@ class Player:
             # PortAudio requires stop after CallbackStop before restarting.
             self.stream.stop()
         self.started = self.ending = False
+        self.turn_bytes = 0
         self.finished = asyncio.Event()
 
     def discard(self):
@@ -106,6 +142,7 @@ class Player:
                 logging.getLogger(__name__).warning("Cannot reuse audio device", exc_info=True)
                 return False
         self.blocks.clear()
+        self.turn_bytes = 0
         self.started = self.ending = False
         # abort() can schedule a delayed finished.set on the event loop.
         # Its bound method must only signal the previous turn.

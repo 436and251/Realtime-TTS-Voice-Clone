@@ -32,6 +32,7 @@ async def send_text(ws, deltas, trace):
 async def play_audio(ws, sender, speaker, owner, trace, listener=None):
     player = None
     first_audio = listener
+    hold_turn = False
     try:
         while True:
             frame = await ws.recv()
@@ -40,6 +41,10 @@ async def play_audio(ws, sender, speaker, owner, trace, listener=None):
                     trace.receive(frame)
                 if first_audio:
                     first_audio._buffering()
+                if hold_turn:
+                    player.buffer_turn(frame)
+                    first_audio = None
+                    continue
                 await player.write(frame)
                 if first_audio and player.started:
                     first_audio._playing()
@@ -54,7 +59,10 @@ async def play_audio(ws, sender, speaker, owner, trace, listener=None):
                     trace.server = event.get("metrics")
             match event["type"]:
                 case "start":
+                    hold_turn = event.get("playback") == "turn"
                     if trace:
+                        if hold_turn:
+                            trace.playback_policy = "turn"
                         trace.rate = event["sample_rate"]
                         trace.trace_id = event.get("trace_id")
                     player = speaker.take_player(event["sample_rate"])
@@ -72,6 +80,10 @@ async def play_audio(ws, sender, speaker, owner, trace, listener=None):
                         raise asyncio.CancelledError
                     return
                 case "done":
+                    if hold_turn:
+                        player.start_turn()
+                        if player.started and listener:
+                            listener._playing()
                     await player.finish()
                     if speaker.keep_open and speaker.idle_player is None:
                         player.reset()

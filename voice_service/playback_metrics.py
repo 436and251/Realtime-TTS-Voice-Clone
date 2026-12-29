@@ -13,6 +13,7 @@ class PlaybackMetrics:
             "steps": options.get("steps", 6), "ttft_ms": ttft_ms,
         }
         self.rate = None
+        self.playback_policy = "stream"
         self.trace_id = self.server = None
         self.text = self.packet = self.playback = self.signal = None
         self.interrupted = self.stopped = None
@@ -69,6 +70,8 @@ class PlaybackMetrics:
         return {
             **self.options, "outcome": outcome, "trace_id": self.trace_id,
             "server": self.server, "gate_rejected": self.rejected,
+            "playback": self.playback_policy,
+            "turn_wait_ms": elapsed_ms(self.packet, self.playback) if self.playback_policy == "turn" else None,
             "first_text_ms": elapsed_ms(self.start, self.text),
             "first_packet_ms": elapsed_ms(self.start, self.packet),
             "first_playback_ms": elapsed_ms(self.start, self.playback),

@@ -53,6 +53,26 @@ asyncio.run(main())
 - `await client.replace(...)` 和新一轮 `start()` 都会取消上一轮。应持有各自的会话对象，旧会话的 `interrupt()` 或 `close()` 不会停止新一轮。旧会话的等待者会收到 `asyncio.CancelledError`。正在执行的底层推理可能要等当前计算块完成才能释放。
 - `await client.close()` 会打断当前回答，等待连接清理并关闭设备。关闭后如需再次使用，请创建新的客户端。
 
+## 整轮播放调度
+
+本地服务在每轮开始时按推理设备和 `strategy` 选择调度方式。更新服务和客户端后重启即可生效。`VoiceClient`、`Speaker` 和命令行共用同一个播放器。
+
+| 设备与策略 | 开播时机 |
+|---|---|
+| CPU + `auto`（默认） | 文本仍逐段合成。客户端持续收包，在服务确认本轮完成后一次启动播放 |
+| CUDA、MPS + `auto` | 沿用服务端分段 RTF 判断，首包到达后立即交给播放器 |
+| 任意设备 + `realtime`、`buffered`、`complete` | 沿用原来的分段策略，不额外等待整轮结束。慢 CPU 可能出现间断 |
+
+CPU 的整轮策略优先保证连续性。即使首段生成很快，后续文字和音频也可能迟到，因此不凭首段速度提前开播。`flush()` 只提交断句。使用 `start()` 后要调用 `finish()`，使用异步文本流时要让迭代器正常结束。持续不结束的文本源请按回答分轮，或显式选择 `realtime`。整轮策略保留原始 PCM、自然停顿和语速。打断、替换或出错时丢弃未播音频。
+
+```powershell
+python -X utf8 desktop.py --voice suis_auto --language zh --strategy auto --metrics
+```
+
+对话服务在 CPU 的 `auto` 模式下向原有 `start` 响应增加 `"playback":"turn"`。自定义客户端可据此暂存 PCM，收到 `done` 再播放。没有该字段时客户端按原协议流式播放。HTTP 和 `/v1/speech` 不变。
+
+整轮音频按包保留在内存，上限为 256 MiB 或 65,536 包，先到者为准。48 kHz 单声道 PCM16 每分钟约 5.5 MiB。超限时本轮报错，不落盘、不截断播放。请拆分过长回答或选 `buffered`。性能报告中的 `peak_buffer_ms` 会包含整轮预存的音频。比较不同策略时可同时关注首播延迟、`underruns` 和 `underrun_ms`。
+
 ## 状态与事件
 
 `client.current` 是最近一次会话，`client.state` 反映其状态。每轮有独立的 `session.id`，即使未启用性能观测也可用。它与服务端性能报告的 `trace_id` 分开管理。

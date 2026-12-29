@@ -34,6 +34,8 @@ async def speak(deltas, upstream_ttft_ms=None):
 | `outcome` / `gate_rejected` | 任务结果为 done、interrupted 或 failed，另标记是否触发拒读 |
 | `ttft_ms` | 由上游提供的大模型首个 Token 耗时，单位毫秒，未提供则留空 |
 | `first_text_ms` | 客户端从异步流取得首个非空白文本块 |
+| `playback` | 客户端实际调度方式，`turn` 为整轮就绪后播放，`stream` 为流式播放 |
+| `turn_wait_ms` | 整轮模式从首个 PCM 包到首次输出回调的时间，含后续合成等待。流式或未开播时为空 |
 | `first_packet_ms` | 收到第一包 PCM |
 | `first_playback_ms` | 音频回调首次向输出缓冲区写入服务端 PCM，包括静音 |
 | `first_signal_ms` | 首个绝对幅值达到 128 的 PCM16 采样所在回调时刻，加上块内偏移 |
@@ -65,6 +67,6 @@ async def speak(deltas, upstream_ttft_ms=None):
 | `generated_ms` | 模型生成的原始音频总时长，裁剪、变速前统计 |
 | `rtf` | 生成耗时除以原始音频时长，大于 1 表示本轮生成慢于原速播放 |
 
-例如首块生成很早但发送较晚时，先检查缓冲策略。若首包很早到达、播放回调启动很晚，再检查设备初始化。若回调及时但有效信号很晚，再检查前导静音。
+例如首块生成很早但发送较晚时，先检查缓冲策略。若首包很早到达、播放回调启动很晚，请先看 `playback` 和 `turn_wait_ms`。CPU 的 `auto` 会等整轮合成完成。流式模式下再检查设备初始化。若回调及时但有效信号很晚，再检查前导静音。
 
 打断会优先停播，连接提前关闭时 `server` 可能为空。若服务取消了已取得模型的生成任务，工作线程在关闭生成器后通过 `uvicorn.error` 的 INFO 日志输出 `trace_id` 和 `cancel_release_ms`，可与客户端报告关联。该值从服务端启动取消清理算起，不包含网络传输。正在执行的原生计算仍需返回，取消响应不会等待清理结束。
