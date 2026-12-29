@@ -63,21 +63,31 @@ class Engine:
             yield from self.backend.generate(text, voice, request.steps, streaming)
 
     @asynccontextmanager
-    async def job(self, request, streaming, link=None):
+    async def job(self, request, streaming, link=None, metrics=None):
         if self.pending >= self.max_jobs:
             raise Busy("合成队列已满，请稍后重试")
+        queued = perf_counter() if metrics else None
         self.pending += 1
         try:
             async with self.lock:
                 cancelled = Event()
                 chunks = self._generate(request, streaming, cancelled, link)
+                if metrics:
+                    chunks = metrics.measure(chunks, queued)
+                aborted = False
                 try:
                     yield chunks
+                except asyncio.CancelledError:
+                    aborted = True
+                    raise
                 finally:
                     # Queue cleanup behind any in-flight native kernel. Never close a
                     # running generator from another thread or block the event loop.
                     cancelled.set()
-                    self.worker.submit(chunks.close)
+                    if aborted and metrics:
+                        self.worker.submit(metrics.close_cancelled, chunks, perf_counter())
+                    else:
+                        self.worker.submit(chunks.close)
         finally:
             self.pending -= 1
 

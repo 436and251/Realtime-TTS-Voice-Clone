@@ -5,32 +5,49 @@ import asyncio
 import codecs
 import importlib
 import json
+import math
 import sys
+from time import perf_counter
 
 from websockets.asyncio.client import connect
 
 from voice_service.playback import Player
+from voice_service.playback_metrics import PlaybackMetrics
 
 
-async def send_text(ws, deltas):
+async def send_text(ws, deltas, trace):
     async for text in deltas:
+        if trace and trace.text is None and text.strip():
+            trace.text = perf_counter()
         await ws.send(json.dumps({"type": "delta", "text": text}, ensure_ascii=False))
         await asyncio.sleep(0)  # Cached model responses may yield without suspending.
     await ws.send('{"type":"end"}')
 
 
-async def play_audio(ws, sender, speaker, owner):
+async def play_audio(ws, sender, speaker, owner, trace):
     player = None
     try:
         while True:
             frame = await ws.recv()
             if isinstance(frame, bytes):
+                if trace:
+                    trace.receive(frame)
                 await player.write(frame)
                 continue
             event = json.loads(frame)
+            if trace:
+                if event["type"] == "segment":
+                    trace.new_segment = True
+                    trace.rejected |= event.get("gate") == "rejected"
+                elif event["type"] in ("done", "cancelled"):
+                    trace.server = event.get("metrics")
             match event["type"]:
                 case "start":
+                    if trace:
+                        trace.rate = event["sample_rate"]
+                        trace.trace_id = event.get("trace_id")
                     player = speaker.take_player(event["sample_rate"])
+                    player.metrics = trace
                 case "segment" if event.get("gate") == "rejected":
                     sender.cancel()
                 case "error":
@@ -53,12 +70,15 @@ async def play_audio(ws, sender, speaker, owner):
     finally:
         if player is not None:
             player.close()
+        if trace:
+            trace.stopped = perf_counter()
 
 
 class Speaker:
     def __init__(self, port=9880):
         self.url = f"ws://127.0.0.1:{port}/v1/dialogue"
         self.current = None
+        self.trace = None
         self.idle_player = None
         self.keep_open = False
 
@@ -88,19 +108,41 @@ class Speaker:
 
     def interrupt(self):
         if self.current and not self.current.done():
+            if self.trace and self.trace.interrupted is None and self.trace.stopped is None:
+                self.trace.interrupted = perf_counter()
             self.current.cancel()
 
-    def play(self, deltas, **options):
+    def play(self, deltas, *, metrics=False, on_metrics=None, ttft_ms=None, **options):
         """Schedule an async iterable of text deltas on the current event loop."""
+        if ttft_ms is not None and (not math.isfinite(ttft_ms) or ttft_ms < 0):
+            raise ValueError("ttft_ms must be finite and non-negative")
         self.interrupt()
-        self.current = asyncio.create_task(self._run(deltas, options))
+        trace = None
+        if metrics or on_metrics is not None:
+            options["metrics"] = True
+            trace = PlaybackMetrics(options, ttft_ms)
+        self.trace = trace
+        self.current = asyncio.create_task(self._run(deltas, options, trace))
+        if on_metrics is not None:
+            def publish(task):
+                if task.cancelled():
+                    on_metrics(trace.report("interrupted"))
+                elif task.exception():
+                    on_metrics(trace.report("failed"))
+                else:
+                    on_metrics(task.result())
+
+            self.current.add_done_callback(publish)
         return self.current
 
-    async def _run(self, deltas, options):
+    async def _run(self, deltas, options, trace):
+        if trace and "numpy" not in sys.modules:
+            # Load optional analysis code before the first PCM, off the event loop.
+            await asyncio.to_thread(importlib.import_module, "numpy")
         async with connect(self.url) as ws:
             await ws.send(json.dumps({**options, "type": "start"}))
-            sender = asyncio.create_task(send_text(ws, deltas))
-            receiver = asyncio.create_task(play_audio(ws, sender, self, asyncio.current_task()))
+            sender = asyncio.create_task(send_text(ws, deltas, trace))
+            receiver = asyncio.create_task(play_audio(ws, sender, self, asyncio.current_task(), trace))
             try:
                 await asyncio.wait((sender, receiver), return_when=asyncio.FIRST_COMPLETED)
                 if sender.done() and not sender.cancelled():
@@ -111,6 +153,8 @@ class Speaker:
                 receiver.cancel()
                 sender.cancel()
                 await asyncio.gather(receiver, sender, return_exceptions=True)
+        if trace:
+            return trace.report("done")
 
 
 async def line_tokens(line):
@@ -133,6 +177,7 @@ def report(task):
 
 async def console():
     parser = argparse.ArgumentParser(description="桌面语音助手播放测试")
+    parser.add_argument("--metrics", action="store_true", help="向标准错误输出每轮性能 JSON")
     parser.add_argument("--voice")
     parser.add_argument("--language", default="auto")
     parser.add_argument("--port", type=int, default=9880)
@@ -142,6 +187,8 @@ async def console():
     args = parser.parse_args()
     speaker = Speaker(args.port)
     options = dict(voice=args.voice, language=args.language, strategy=args.strategy)
+    if args.metrics:
+        options["on_metrics"] = lambda data: print(json.dumps(data, ensure_ascii=False), file=sys.stderr)
     if args.stdin:
         await speaker.play(pipe_tokens(sys.stdin.buffer), **options)
         return

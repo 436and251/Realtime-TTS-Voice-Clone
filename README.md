@@ -109,7 +109,7 @@ Invoke-WebRequest "$base/v1/audio/speech" -Method Post -ContentType "application
 
 ## 实时对话和打断
 
-按上文启动服务，另开一个终端运行桌面客户端。需要默认音频输出设备，Linux 播放端还需要 PortAudio。已有环境可运行 `python -m pip install "sounddevice>=0.5,<1"`。
+按上文启动服务，另开一个终端运行桌面客户端。加 `--metrics` 可在每轮结束时查看[端到端性能报告](docs/metrics.md)。需要默认音频输出设备，Linux 播放端还需要 PortAudio。已有环境可运行 `python -m pip install "sounddevice>=0.5,<1"`。
 
 ```powershell
 Set-Location 'D:\Code-Programmes\voice-maker'

@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .backend import Continuation
 from .buffer import ClauseJoin
+from .metrics import GenerationMetrics
 from .notices import language_code
 from .delivery import deliver
 from .requests import Options, Stream, Timing
@@ -17,6 +18,7 @@ from .segmentation import Segmenter
 
 class Start(Options, Timing):
     type: Literal["start"]
+    metrics: bool = Field(False, strict=True)
 
     @field_validator("language")
     @classmethod
@@ -31,7 +33,7 @@ class Delta(BaseModel):
     text: str = Field(max_length=16384)
 
 
-async def receive_text(ws, queue, strategy):
+async def receive_text(ws, queue, strategy, metrics=None):
     parser = Segmenter(early_clause=strategy == "realtime")
     remaining = 16384
     ended = False
@@ -54,17 +56,21 @@ async def receive_text(ws, queue, strategy):
             remaining -= len(delta.text)
             if remaining < 0:
                 raise ValueError("单次回复超过 16384 字符")
+            if metrics and metrics.origin is None and delta.text.strip():
+                metrics.text()
             parts = parser.feed(delta.text)
         # Admission must never block the reader behind a pending cancel.
         if queue.qsize() + len(parts) > 128:
             raise ValueError("待合成分段超过 128 段")
         for part in parts:
+            if metrics:
+                metrics.segment()
             queue.put_nowait((part, parser.early))
         if ended:
             queue.put_nowait(None)
 
 
-async def deliver_clause(ws, engine, request, event, join, link):
+async def deliver_clause(ws, engine, request, event, join, link, metrics=None):
     adjust = join.tail if event["index"] == 0 else join.head
     heard = False
 
@@ -74,17 +80,17 @@ async def deliver_clause(ws, engine, request, event, join, link):
         heard = heard or join.audible(output)
         return output
 
-    await deliver(ws, engine, request, event, checked, link)
+    await deliver(ws, engine, request, event, checked, link, metrics)
     if not heard:
         # The segment header and quiet PCM are already on the wire.
         link = None
-        await deliver(ws, engine, request, None, checked)
+        await deliver(ws, engine, request, None, checked, metrics=metrics)
         if not heard:
             raise ValueError("连续两次合成未检测到有效音频")
     return link if event["index"] == 0 else None
 
 
-async def synthesize(ws, engine, queue, options):
+async def synthesize(ws, engine, queue, options, metrics=None):
     index = 0
     join = None
     link = Continuation()
@@ -100,10 +106,10 @@ async def synthesize(ws, engine, queue, options):
         if request.rejected:
             event["gate"] = "rejected"
         if early and index < 2 and not request.rejected:
-            link = await deliver_clause(ws, engine, request, event, join, link)
+            link = await deliver_clause(ws, engine, request, event, join, link, metrics)
         else:
             link = None
-            await deliver(ws, engine, request, event)
+            await deliver(ws, engine, request, event, metrics=metrics)
         if request.rejected:
             # Do not speak the rest of a multi-line code block.
             break
@@ -116,12 +122,16 @@ async def handle_dialogue(ws, engine):
     if first["type"] == "websocket.disconnect":
         return
     start = Start.model_validate_json(first.get("text") or "")
-    options = start.model_dump(exclude={"type"})
-    await ws.send_json({"type": "start", "sample_rate": engine.rate,
-                        "format": "pcm_s16le", "channels": 1})
+    options = start.model_dump(exclude={"type", "metrics"})
+    header = {"type": "start", "sample_rate": engine.rate, "format": "pcm_s16le", "channels": 1}
+    metrics = None
+    if start.metrics:
+        metrics = GenerationMetrics(engine.rate, engine.backend.device, start.steps)
+        header["trace_id"] = metrics.trace_id
+    await ws.send_json(header)
     queue = asyncio.Queue()
-    reader = asyncio.create_task(receive_text(ws, queue, start.strategy))
-    writer = asyncio.create_task(synthesize(ws, engine, queue, options))
+    reader = asyncio.create_task(receive_text(ws, queue, start.strategy, metrics))
+    writer = asyncio.create_task(synthesize(ws, engine, queue, options, metrics))
     try:
         await asyncio.wait((reader, writer), return_when=asyncio.FIRST_COMPLETED)
     finally:
@@ -130,4 +140,7 @@ async def handle_dialogue(ws, engine):
         await asyncio.gather(reader, writer, return_exceptions=True)
     result = writer.result() if reader.cancelled() else reader.result()
     if result:
-        await ws.send_json({"type": result})
+        event = {"type": result}
+        if metrics:
+            event["metrics"] = metrics.report()
+        await ws.send_json(event)

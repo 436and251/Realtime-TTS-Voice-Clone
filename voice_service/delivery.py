@@ -1,5 +1,6 @@
 """Bounded WebSocket delivery shared by speech and dialogue."""
 import asyncio
+from time import perf_counter
 
 from .buffer import LeadingTrim, MAX_PACKET_BYTES
 from .tempo import Tempo
@@ -7,7 +8,7 @@ from .tempo import Tempo
 SEND_TIMEOUT = 1.0
 
 
-async def deliver(ws, engine, request, header, adjust=None, link=None):
+async def deliver(ws, engine, request, header, adjust=None, link=None, metrics=None):
     """Release the model as soon as the last packet is queued."""
     packets = asyncio.Queue(maxsize=8)
 
@@ -21,7 +22,7 @@ async def deliver(ws, engine, request, header, adjust=None, link=None):
         trim = LeadingTrim(engine.rate) if (
             header and header.get("index") == 0 and request.strategy == "realtime"
         ) else None
-        async with engine.job(request, streaming=True, link=link) as chunks:
+        async with engine.job(request, streaming=True, link=link, metrics=metrics) as chunks:
             if header is not None:
                 packets.put_nowait(header)
             async for pcm in engine.packets(chunks, request.strategy, request.initial_ms):
@@ -48,6 +49,8 @@ async def deliver(ws, engine, request, header, adjust=None, link=None):
                 await ws.send_json(event)
         while (pcm := await packets.get()) is not None:
             async with asyncio.timeout(SEND_TIMEOUT):
+                if metrics and metrics.sent is None:
+                    metrics.sent = perf_counter()
                 await ws.send_bytes(pcm)
 
     producer = asyncio.create_task(produce())

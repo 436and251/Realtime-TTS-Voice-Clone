@@ -28,6 +28,7 @@ class Player:
         import sounddevice as sd
 
         self.rate = rate
+        self.metrics = None
         self.blocks = deque()
         self.block_bytes = 2 * (rate // 50)  # 20 ms of mono PCM16
         self.started = self.ending = False
@@ -56,6 +57,8 @@ class Player:
                 self.blocks.popleft()
             else:
                 self.blocks[0] = block[count:]
+        if self.metrics:
+            self.metrics.render(offset // 2, frames)
         if offset < len(target):
             target[offset:] = bytes(len(target) - offset)
         if self.ending and not self.blocks:
@@ -70,7 +73,10 @@ class Player:
                 await asyncio.sleep(0.01)
             if self.finished.is_set():
                 raise RuntimeError("音频设备意外停止")
-            self.blocks.append(data[offset:offset + self.block_bytes])
+            block = data[offset:offset + self.block_bytes]
+            if self.metrics:
+                self.metrics.enqueue(len(block) // 2)
+            self.blocks.append(block)
             # Some drivers request more than 20 ms synchronously during start().
             if not self.started and (len(self.blocks) == 100 or offset + self.block_bytes >= len(data)):
                 self.stream.start()
