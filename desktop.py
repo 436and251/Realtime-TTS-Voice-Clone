@@ -13,10 +13,15 @@ from websockets.asyncio.client import connect
 
 from voice_service.playback import Player
 from voice_service.playback_metrics import PlaybackMetrics
+from voice_service.session import FLUSH
 
 
 async def send_text(ws, deltas, trace):
     async for text in deltas:
+        if text is FLUSH:
+            await ws.send('{"type":"flush"}')
+            await asyncio.sleep(0)
+            continue
         if trace and trace.text is None and text.strip():
             trace.text = perf_counter()
         await ws.send(json.dumps({"type": "delta", "text": text}, ensure_ascii=False))
@@ -24,15 +29,21 @@ async def send_text(ws, deltas, trace):
     await ws.send('{"type":"end"}')
 
 
-async def play_audio(ws, sender, speaker, owner, trace):
+async def play_audio(ws, sender, speaker, owner, trace, listener=None):
     player = None
+    first_audio = listener
     try:
         while True:
             frame = await ws.recv()
             if isinstance(frame, bytes):
                 if trace:
                     trace.receive(frame)
+                if first_audio:
+                    first_audio._buffering()
                 await player.write(frame)
+                if first_audio and player.started:
+                    first_audio._playing()
+                    first_audio = None
                 continue
             event = json.loads(frame)
             if trace:
@@ -48,11 +59,17 @@ async def play_audio(ws, sender, speaker, owner, trace):
                         trace.trace_id = event.get("trace_id")
                     player = speaker.take_player(event["sample_rate"])
                     player.metrics = trace
-                case "segment" if event.get("gate") == "rejected":
-                    sender.cancel()
+                case "segment":
+                    rejected = event.get("gate") == "rejected"
+                    if listener:
+                        listener._segment(rejected)
+                    if rejected:
+                        sender.cancel()
                 case "error":
                     raise RuntimeError(event["message"])
                 case "cancelled":
+                    if listener:
+                        raise asyncio.CancelledError
                     return
                 case "done":
                     await player.finish()
@@ -112,7 +129,7 @@ class Speaker:
                 self.trace.interrupted = perf_counter()
             self.current.cancel()
 
-    def play(self, deltas, *, metrics=False, on_metrics=None, ttft_ms=None, **options):
+    def play(self, deltas, *, metrics=False, on_metrics=None, ttft_ms=None, _listener=None, **options):
         """Schedule an async iterable of text deltas on the current event loop."""
         if ttft_ms is not None and (not math.isfinite(ttft_ms) or ttft_ms < 0):
             raise ValueError("ttft_ms must be finite and non-negative")
@@ -122,7 +139,7 @@ class Speaker:
             options["metrics"] = True
             trace = PlaybackMetrics(options, ttft_ms)
         self.trace = trace
-        self.current = asyncio.create_task(self._run(deltas, options, trace))
+        self.current = asyncio.create_task(self._run(deltas, options, trace, _listener))
         if on_metrics is not None:
             def publish(task):
                 if task.cancelled():
@@ -135,17 +152,21 @@ class Speaker:
             self.current.add_done_callback(publish)
         return self.current
 
-    async def _run(self, deltas, options, trace):
+    async def _run(self, deltas, options, trace, listener=None):
         if trace and "numpy" not in sys.modules:
             # Load optional analysis code before the first PCM, off the event loop.
             await asyncio.to_thread(importlib.import_module, "numpy")
         async with connect(self.url) as ws:
             await ws.send(json.dumps({**options, "type": "start"}))
             sender = asyncio.create_task(send_text(ws, deltas, trace))
-            receiver = asyncio.create_task(play_audio(ws, sender, self, asyncio.current_task(), trace))
+            receiver = asyncio.create_task(
+                play_audio(ws, sender, self, asyncio.current_task(), trace, listener)
+            )
             try:
                 await asyncio.wait((sender, receiver), return_when=asyncio.FIRST_COMPLETED)
-                if sender.done() and not sender.cancelled():
+                # A gated turn must finish playing its notice. An upstream
+                # cancellation sends no end frame, so the server cannot finish it.
+                if sender.done() and (not sender.cancelled() or (listener and not listener.rejected)):
                     await sender
                 await receiver
             finally:

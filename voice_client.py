@@ -1,0 +1,90 @@
+"""Async client for Voice Maker's local dialogue service."""
+
+import asyncio
+from collections.abc import AsyncIterable
+
+from desktop import Speaker
+from voice_service.session import VoiceSession, VoiceState
+
+__all__ = ["VoiceClient", "VoiceSession", "VoiceState"]
+
+
+class VoiceClient:
+    """Use one client per playback channel and asyncio event loop."""
+
+    def __init__(self, port=9880, *, queue_size=64, on_state=None, **defaults):
+        if type(queue_size) is not int or queue_size < 1:
+            raise ValueError("queue_size must be a positive integer")
+        self._speaker = Speaker(port)
+        self._defaults = defaults
+        self._on_state = on_state
+        self._limit = queue_size
+        self._closed = False
+        self._tasks = set()
+        self.current: VoiceSession | None = None
+
+    @property
+    def state(self) -> VoiceState:
+        return self.current.state if self.current else VoiceState.IDLE
+
+    async def __aenter__(self):
+        self._check_open()
+        await self._speaker.__aenter__()
+        return self
+
+    async def __aexit__(self, *exc):
+        await self.close()
+
+    def _check_open(self):
+        if self._closed:
+            raise RuntimeError("VoiceClient is closed")
+
+    def _begin(self, source, options):
+        self._check_open()
+        settings = self._defaults | options
+        listener = settings.pop("on_state", self._on_state)
+        turn = VoiceSession(self._speaker, self._limit, listener, source is None)
+        stream = turn._stream() if source is None else source
+        task = self._speaker.play(stream, _listener=turn, **settings)
+        # Replaced sockets may still be closing while the next reply starts.
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        self.current = turn
+        turn._attach(task)
+        return turn
+
+    async def start(self, **options) -> VoiceSession:
+        """Start a push session. The first write need not wait for the handshake."""
+        return self._begin(None, options)
+
+    async def replace(self, **options) -> VoiceSession:
+        return await self.start(**options)
+
+    async def play(self, deltas: AsyncIterable[str], **options):
+        """Play an existing asynchronous text stream and wait for completion."""
+        if not isinstance(deltas, AsyncIterable):
+            raise TypeError("Expected an async iterable of text deltas")
+        source = aiter(deltas)
+        turn = self._begin(source, options)
+        try:
+            return await turn._task
+        finally:
+            # Cancellation can land in socket.send while the generator is at yield.
+            close = getattr(source, "aclose", None)
+            if close:
+                await close()
+
+    async def interrupt(self):
+        if self.current:
+            await self.current.interrupt()
+
+    async def close(self):
+        """Stop playback and release all outstanding sockets and the idle device."""
+        if self._closed:
+            return
+        self._closed = True
+        await self.interrupt()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        await self._speaker.__aexit__(None, None, None)
+        self.current = None
